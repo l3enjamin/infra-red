@@ -24,16 +24,16 @@ repository = "https://github.com/l3enjamin/infra-red"
 
 [workspace.dependencies]
 # Internal workspace crates
-ir-core = { path = "crates/ir-core" }
-ir-manifest = { path = "crates/ir-manifest" }
-ir-resolver = { path = "crates/ir-resolver" }
-ir-store = { path = "crates/ir-store" }
-ir-secrets = { path = "crates/ir-secrets" }
-ir-targets = { path = "crates/ir-targets" }
-ir-runtime = { path = "crates/ir-runtime" }
-ir-sandbox = { path = "crates/ir-sandbox" }
-ir-acp = { path = "crates/ir-acp" }
-ir-mcp-server = { path = "crates/ir-mcp-server" }
+ir-core = { path = "crates/ir-core", version = "0.1.0" }
+ir-manifest = { path = "crates/ir-manifest", version = "0.1.0" }
+ir-resolver = { path = "crates/ir-resolver", version = "0.1.0" }
+ir-store = { path = "crates/ir-store", version = "0.1.0" }
+ir-secrets = { path = "crates/ir-secrets", version = "0.1.0" }
+ir-targets = { path = "crates/ir-targets", version = "0.1.0" }
+ir-runtime = { path = "crates/ir-runtime", version = "0.1.0" }
+ir-sandbox = { path = "crates/ir-sandbox", version = "0.1.0" }
+ir-acp = { path = "crates/ir-acp", version = "0.1.0" }
+ir-mcp-server = { path = "crates/ir-mcp-server", version = "0.1.0" }
 
 # Async, CLI & Observability
 tokio = { version = "1", features = ["full"] }
@@ -45,6 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Serialization, Schemas & Errors
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml_ng = "0.10"
 schemars = "1.0"
 thiserror = "2"
 anyhow = "1.0"
