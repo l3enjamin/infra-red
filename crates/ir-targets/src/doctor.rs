@@ -1,23 +1,33 @@
-//! Ticket `IR-106`: `ir doctor` context-window token-bloat estimator, target drift checker,
-//! plaintext secret scanner, and MCP 2025-11-25 deprecation auditor.
+//! Ticket `IR-106`: `ir doctor` context-window token-bloat heuristic estimator, target drift
+//! checker, plaintext secret scanner, and MCP 2025-11-25 deprecation auditor.
 
 use crate::drift::TargetHashState;
 use ir_core::IrResult;
-use ir_manifest::manifest::{ProjectManifest, looks_like_plaintext_secret};
+use ir_manifest::manifest::{ProjectManifest, contains_plaintext_secret};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// Conservative mid-range upfront tool-definition token estimate per attached MCP server.
-const ESTIMATED_TOKENS_PER_MCP_SERVER: usize = 12_000;
+/// Rough heuristic estimate of upfront tool-definition tokens per attached MCP server
+/// (not a live measurement; actual usage depends on each server's tool schema count).
+pub const ESTIMATED_TOKENS_PER_MCP_SERVER: usize = 12_000;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub mcp_server_count: usize,
+    /// Rough heuristic estimate (`mcp_server_count * 12_000`), not a live measurement.
     pub estimated_upfront_tokens: usize,
     pub drifted_files: Vec<String>,
     pub plaintext_secret_findings: Vec<String>,
     pub deprecation_warnings: Vec<String>,
     pub recommendations: Vec<String>,
+}
+
+impl DoctorReport {
+    /// Returns `true` if the audit found issues that should fail CI in `--strict` mode
+    /// (plaintext secrets or drifted target files).
+    pub fn has_strict_failures(&self) -> bool {
+        !self.plaintext_secret_findings.is_empty() || !self.drifted_files.is_empty()
+    }
 }
 
 /// Runs all workspace health checks for `ir doctor`.
@@ -32,9 +42,10 @@ pub fn audit_repository(project_root: &Path) -> IrResult<DoctorReport> {
 
         if manifest.mcp.len() >= 3 && manifest.profiles.is_empty() {
             report.recommendations.push(format!(
-                "{} MCP servers are attached globally (~{} upfront tokens/turn). Define `[profiles.<name>]` in infra-red.toml to scope tools per task.",
+                "{} MCP servers are attached globally (rough heuristic estimate: ~{} upfront tokens/turn at {} tokens/server, not measured). Define `[profiles.<name>]` in infra-red.toml to scope tools per task.",
                 manifest.mcp.len(),
-                report.estimated_upfront_tokens
+                report.estimated_upfront_tokens,
+                ESTIMATED_TOKENS_PER_MCP_SERVER
             ));
         }
 
@@ -73,13 +84,13 @@ pub fn audit_repository(project_root: &Path) -> IrResult<DoctorReport> {
     for rel in scan_paths {
         let full = project_root.join(rel);
         if let Ok(content) = std::fs::read_to_string(&full) {
-            for token in content.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
-                if looks_like_plaintext_secret(token) {
-                    report.plaintext_secret_findings.push(format!(
-                        "Possible plaintext credential detected in `{rel}` (run `ir migrate` + `ir secret set`)"
-                    ));
-                    break;
-                }
+            let found = content
+                .lines()
+                .any(|line| line.split(['"', '\'']).any(contains_plaintext_secret));
+            if found {
+                report.plaintext_secret_findings.push(format!(
+                    "Possible plaintext credential detected in `{rel}` (run `ir migrate` + `ir secret set`)"
+                ));
             }
         }
     }

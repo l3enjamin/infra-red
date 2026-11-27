@@ -8,7 +8,8 @@ no-default-features = false
 [advisories]
 version = 2
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "Transitive chrono dependency via upstream rmcp/ACP SDKs; unmaintained notice only, no security vulnerability" },
+    # Tracking: https://github.com/l3enjamin/infra-red/pull/1 (re-review by 2027-03-01 when upstream rmcp/ACP SDKs drop the unmaintained transitive dependency).
+    { id = "RUSTSEC-2026-0543", reason = "Transitive dependency via upstream rmcp/ACP SDKs; unmaintained notice only, no security vulnerability (tracking: PR #1, re-review by 2027-03-01)" },
 ]
 
 [licenses]

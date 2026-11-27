@@ -8,11 +8,13 @@
 //!   and unit-tested in parallel without network, OS keyring, or sandbox privileges.
 
 pub mod error;
+pub mod fs;
 pub mod testing;
 pub mod traits;
 pub mod types;
 
 pub use error::{IrError, IrResult};
+pub use fs::{write_file_atomic, write_file_atomic_restricted};
 pub use traits::{
     AgentRuntime, ArtifactSource, ProtocolBridge, SandboxBackend, SecretProvider, TargetAdapter,
 };

@@ -3,8 +3,11 @@
 
 use crate::drift::TargetHashState;
 use async_trait::async_trait;
-use ir_core::{ArtifactKind, IrResult, ReconcileReport, ResolvedArtifact, TargetAdapter};
-use ir_manifest::manifest::{McpServerSpec, ProjectManifest};
+use ir_core::{
+    ArtifactKind, IrError, IrResult, ReconcileReport, ResolvedArtifact, TargetAdapter,
+    write_file_atomic,
+};
+use ir_manifest::manifest::{McpServerSpec, ProjectManifest, is_valid_manifest_name};
 use ir_store::{LinkStrategy, materialize_tree};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -23,8 +26,21 @@ const ALL_KINDS: &[ArtifactKind] = &[
     ArtifactKind::Plugin,
 ];
 
+/// Returns the default skill materialization strategy for `target`.
+///
+/// - VS Code Copilot cannot traverse symlinked skill directories and always uses `CowOrHardlink`.
+/// - Windows defaults to `CowOrHardlink` across all targets because symlink creation fails
+///   without Developer Mode or elevated privileges.
+pub fn default_skill_link_strategy(target: &str, is_windows: bool) -> LinkStrategy {
+    if is_windows || matches!(target, "vscode" | "copilot") {
+        LinkStrategy::CowOrHardlink
+    } else {
+        LinkStrategy::Symlink
+    }
+}
+
 macro_rules! simple_target_adapter {
-    ($name:ident, $id:expr, $symlinks:expr) => {
+    ($name:ident, $id:expr, $unix_symlinks:expr) => {
         #[derive(Debug, Default, Clone)]
         pub struct $name;
 
@@ -35,7 +51,7 @@ macro_rules! simple_target_adapter {
             }
 
             fn supports_symlinks(&self) -> bool {
-                $symlinks
+                $unix_symlinks && cfg!(not(windows))
             }
 
             fn supported_artifact_kinds(&self) -> &'static [ArtifactKind] {
@@ -56,7 +72,7 @@ macro_rules! simple_target_adapter {
                 };
                 for artifact in artifacts {
                     if artifact.kind == ArtifactKind::Skill && artifact.cas_path.exists() {
-                        let dst = skill_destination(self.target_id(), project_root, &artifact.id);
+                        let dst = skill_destination(self.target_id(), project_root, &artifact.id)?;
                         if !dry_run {
                             materialize_tree(&artifact.cas_path, &dst, strategy)?;
                         }
@@ -111,6 +127,18 @@ pub fn project_manifest_to_targets(
     let mut state = TargetHashState::load(project_root)?;
     let mut report = ReconcileReport::default();
 
+    if !use_trampoline {
+        for (name, spec) in &mcp_servers {
+            if !spec.secrets.is_empty() {
+                let keys: Vec<&str> = spec.secrets.keys().map(String::as_str).collect();
+                report.capability_warnings.push(format!(
+                    "MCP server `{name}` declares secrets [{}] with secret_delivery != \"trampoline\"; referencing host environment variables instead of `ir exec-mcp` (never writing plaintext secrets to disk)",
+                    keys.join(", ")
+                ));
+            }
+        }
+    }
+
     let enabled: Vec<String> = if manifest.targets.enabled.is_empty() {
         vec![
             "claude-code".to_string(),
@@ -131,7 +159,7 @@ pub fn project_manifest_to_targets(
             ),
             "codex" => (
                 project_root.join(".codex").join("config.toml"),
-                render_codex_toml(&mcp_servers, use_trampoline),
+                render_codex_toml(&mcp_servers, use_trampoline)?,
             ),
             "antigravity" | "agy" => (
                 project_root.join(".agents").join("mcp_config.json"),
@@ -159,25 +187,18 @@ pub fn project_manifest_to_targets(
         }
 
         if !options.dry_run {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(&path, content)?;
+            write_file_atomic(&path, content)?;
             state.record(project_root, &path)?;
         }
         report.files_written.push(path);
 
         // Materialize any local `path:` skills into the target's skill directory.
-        let strategy = if target == "vscode" || target == "copilot" {
-            LinkStrategy::CowOrHardlink
-        } else {
-            LinkStrategy::Symlink
-        };
+        let strategy = default_skill_link_strategy(target, cfg!(windows));
         for (skill_name, spec) in &skills {
             if let Some(rel_src) = spec.source.strip_prefix("path:") {
                 let src_dir = project_root.join(rel_src);
                 if src_dir.exists() {
-                    let dst_dir = skill_destination(target, project_root, skill_name);
+                    let dst_dir = skill_destination(target, project_root, skill_name)?;
                     if !options.dry_run {
                         materialize_tree(&src_dir, &dst_dir, strategy)?;
                     }
@@ -194,9 +215,17 @@ pub fn project_manifest_to_targets(
     Ok(report)
 }
 
-fn skill_destination(target_id: &str, project_root: &Path, skill_name: &str) -> PathBuf {
+fn skill_destination(target_id: &str, project_root: &Path, skill_name: &str) -> IrResult<PathBuf> {
     let clean_name = skill_name.strip_prefix("skill:").unwrap_or(skill_name);
-    match target_id {
+    if !is_valid_manifest_name(clean_name) {
+        return Err(IrError::Manifest {
+            path: project_root.join("infra-red.toml"),
+            message: format!(
+                "refusing to materialize skill with unsafe name `{clean_name}`: must match ^[a-z0-9][a-z0-9-]*$"
+            ),
+        });
+    }
+    let path = match target_id {
         "claude-code" | "claude" => project_root.join(".claude").join("skills").join(clean_name),
         "vscode" | "copilot" => project_root.join(".github").join("skills").join(clean_name),
         "cursor" => project_root.join(".cursor").join("skills").join(clean_name),
@@ -208,7 +237,8 @@ fn skill_destination(target_id: &str, project_root: &Path, skill_name: &str) -> 
             .join(".infrared")
             .join("skills")
             .join(clean_name),
-    }
+    };
+    Ok(path)
 }
 
 fn render_json_mcp(
@@ -229,9 +259,12 @@ fn render_json_mcp(
             if let Some(url) = &spec.url {
                 obj.insert("url".to_string(), json!(url));
             }
+            if !spec.headers.is_empty() {
+                obj.insert("headers".to_string(), json!(spec.headers));
+            }
             Value::Object(obj)
         } else if use_trampoline && !spec.secrets.is_empty() {
-            // Zero-disk-leak trampoline: invoke `ir exec-mcp <name>` so credentials stay in OS keyring.
+            // Zero-disk-leak trampoline: invoke `ir exec-mcp <name>` so credentials stay out of repo configs.
             json!({
                 "command": "ir",
                 "args": ["exec-mcp", name]
@@ -243,8 +276,20 @@ fn render_json_mcp(
             if !spec.args.is_empty() {
                 obj.insert("args".to_string(), json!(spec.args));
             }
-            if !spec.env.is_empty() {
-                obj.insert("env".to_string(), json!(spec.env));
+            let mut env = spec.env.clone();
+            if !use_trampoline {
+                for env_key in spec.secrets.keys() {
+                    env.entry(env_key.clone()).or_insert_with(|| {
+                        if is_vscode {
+                            format!("${{env:{env_key}}}")
+                        } else {
+                            format!("${{{env_key}}}")
+                        }
+                    });
+                }
+            }
+            if !env.is_empty() {
+                obj.insert("env".to_string(), json!(env));
             }
             Value::Object(obj)
         };
@@ -256,27 +301,69 @@ fn render_json_mcp(
     serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_string()) + "\n"
 }
 
-fn render_codex_toml(servers: &BTreeMap<String, McpServerSpec>, use_trampoline: bool) -> String {
-    let mut out = String::from("# Managed by infra-red (`ir sync`).\n");
-    for (name, spec) in servers {
-        out.push_str(&format!("\n[mcp_servers.{name}]\n"));
-        if spec.transport == "streamable-http" || spec.transport == "http" {
-            if let Some(url) = &spec.url {
-                out.push_str(&format!("url = {url:?}\n"));
+fn render_codex_toml(
+    servers: &BTreeMap<String, McpServerSpec>,
+    use_trampoline: bool,
+) -> IrResult<String> {
+    let mut doc = "# Managed by infra-red (`ir sync`).\n"
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| IrError::Other(e.into()))?;
+
+    if !servers.is_empty() {
+        let mut mcp_table = toml_edit::Table::new();
+        mcp_table.set_implicit(true);
+
+        for (name, spec) in servers {
+            let mut entry = toml_edit::Table::new();
+            if spec.transport == "streamable-http" || spec.transport == "http" {
+                if let Some(url) = &spec.url {
+                    entry["url"] = toml_edit::value(url.as_str());
+                }
+                if !spec.headers.is_empty() {
+                    let mut headers = toml_edit::InlineTable::new();
+                    for (k, v) in &spec.headers {
+                        headers.insert(k, v.as_str().into());
+                    }
+                    entry["http_headers"] = toml_edit::value(headers);
+                }
+            } else if use_trampoline && !spec.secrets.is_empty() {
+                entry["command"] = toml_edit::value("ir");
+                let mut args = toml_edit::Array::new();
+                args.push("exec-mcp");
+                args.push(name.as_str());
+                entry["args"] = toml_edit::value(args);
+            } else {
+                let cmd = spec.command.as_deref().unwrap_or("npx");
+                entry["command"] = toml_edit::value(cmd);
+                if !spec.args.is_empty() {
+                    let mut args = toml_edit::Array::new();
+                    for arg in &spec.args {
+                        args.push(arg.as_str());
+                    }
+                    entry["args"] = toml_edit::value(args);
+                }
+                if !spec.env.is_empty() {
+                    let mut env_tbl = toml_edit::InlineTable::new();
+                    for (k, v) in &spec.env {
+                        env_tbl.insert(k, v.as_str().into());
+                    }
+                    entry["env"] = toml_edit::value(env_tbl);
+                }
+                if !use_trampoline && !spec.secrets.is_empty() {
+                    let mut env_vars = toml_edit::Array::new();
+                    for env_key in spec.secrets.keys() {
+                        env_vars.push(env_key.as_str());
+                    }
+                    entry["env_vars"] = toml_edit::value(env_vars);
+                }
             }
-        } else if use_trampoline && !spec.secrets.is_empty() {
-            out.push_str("command = \"ir\"\n");
-            out.push_str(&format!("args = [\"exec-mcp\", {name:?}]\n"));
-        } else {
-            let cmd = spec.command.as_deref().unwrap_or("npx");
-            out.push_str(&format!("command = {cmd:?}\n"));
-            if !spec.args.is_empty() {
-                let args: Vec<String> = spec.args.iter().map(|a| format!("{a:?}")).collect();
-                out.push_str(&format!("args = [{}]\n", args.join(", ")));
-            }
+            mcp_table.insert(name, toml_edit::Item::Table(entry));
         }
+
+        doc["mcp_servers"] = toml_edit::Item::Table(mcp_table);
     }
-    out
+
+    Ok(doc.to_string())
 }
 
 #[cfg(test)]
@@ -285,17 +372,7 @@ mod tests {
     use ir_manifest::manifest::{ProjectMeta, SkillSpec, TargetsConfig};
     use tempfile::tempdir;
 
-    #[test]
-    fn projects_all_five_targets_with_vscode_servers_key_trampoline_and_hardlinks() {
-        let dir = tempdir().unwrap();
-        let local_skill = dir.path().join("local-skills").join("rust-audit");
-        std::fs::create_dir_all(&local_skill).unwrap();
-        std::fs::write(
-            local_skill.join("SKILL.md"),
-            "---\nname: rust-audit\ndescription: Audit crate.\n---\n",
-        )
-        .unwrap();
-
+    fn sample_manifest() -> ProjectManifest {
         let mut mcp = BTreeMap::new();
         mcp.insert(
             "github".to_string(),
@@ -309,6 +386,7 @@ mod tests {
                     "@modelcontextprotocol/server-github".to_string(),
                 ],
                 url: None,
+                headers: BTreeMap::new(),
                 env: BTreeMap::new(),
                 mcp_spec: Some("2026-07-28".to_string()),
                 secrets: BTreeMap::from([(
@@ -330,7 +408,7 @@ mod tests {
             },
         );
 
-        let manifest = ProjectManifest {
+        ProjectManifest {
             project: ProjectMeta {
                 name: "demo".to_string(),
                 schema_version: 1,
@@ -348,7 +426,21 @@ mod tests {
                 secret_delivery: Some("trampoline".to_string()),
             },
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn projects_all_five_targets_with_vscode_servers_key_trampoline_and_hardlinks() {
+        let dir = tempdir().unwrap();
+        let local_skill = dir.path().join("local-skills").join("rust-audit");
+        std::fs::create_dir_all(&local_skill).unwrap();
+        std::fs::write(
+            local_skill.join("SKILL.md"),
+            "---\nname: rust-audit\ndescription: Audit crate.\n---\n",
+        )
+        .unwrap();
+
+        let manifest = sample_manifest();
 
         let report =
             project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
@@ -377,9 +469,13 @@ mod tests {
                 .is_symlink()
         );
 
-        // Codex uses TOML `[mcp_servers.github]`.
+        // Codex uses valid TOML `[mcp_servers.github]` serialized via `toml_edit`.
         let codex_toml = std::fs::read_to_string(dir.path().join(".codex/config.toml")).unwrap();
-        assert!(codex_toml.contains("[mcp_servers.github]"));
+        let parsed_codex: toml::Value = toml::from_str(&codex_toml).unwrap();
+        assert_eq!(
+            parsed_codex["mcp_servers"]["github"]["command"].as_str(),
+            Some("ir")
+        );
 
         // Manual edit drift protection: editing `.mcp.json` prevents clobbering without `--force`.
         std::fs::write(
@@ -395,6 +491,133 @@ mod tests {
             std::fs::read_to_string(dir.path().join(".mcp.json"))
                 .unwrap()
                 .contains("hand-edited")
+        );
+    }
+
+    #[test]
+    fn first_sync_protects_existing_hand_written_config_until_force() {
+        let dir = tempdir().unwrap();
+        let mcp_path = dir.path().join(".mcp.json");
+        std::fs::write(&mcp_path, "{\"mcpServers\": {\"hand-written\": {}}}\n").unwrap();
+
+        let manifest = sample_manifest();
+        let first =
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
+                .unwrap();
+        assert!(first.files_skipped_due_to_drift.contains(&mcp_path));
+        assert!(
+            std::fs::read_to_string(&mcp_path)
+                .unwrap()
+                .contains("hand-written")
+        );
+
+        let forced = project_manifest_to_targets(
+            dir.path(),
+            &manifest,
+            None,
+            ReconcileOptions {
+                dry_run: false,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert!(forced.files_skipped_due_to_drift.is_empty());
+        assert!(
+            std::fs::read_to_string(&mcp_path)
+                .unwrap()
+                .contains("exec-mcp")
+        );
+    }
+
+    #[test]
+    fn rejects_path_traversal_in_skill_destination() {
+        let dir = tempdir().unwrap();
+        let err = skill_destination("vscode", dir.path(), "../../outside").unwrap_err();
+        assert!(matches!(err, IrError::Manifest { .. }));
+    }
+
+    #[test]
+    fn render_codex_toml_handles_special_keys_and_unicode_safely() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "bad.key\n[injected]".to_string(),
+            McpServerSpec {
+                source: "npm:demo".to_string(),
+                version: None,
+                transport: "stdio".to_string(),
+                command: Some("npx".to_string()),
+                args: vec!["--label".to_string(), "日本語".to_string()],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::from([("MODE".to_string(), "strict".to_string())]),
+                mcp_spec: None,
+                secrets: BTreeMap::new(),
+                network_allowlist: Vec::new(),
+                sandbox: None,
+            },
+        );
+
+        let rendered = render_codex_toml(&servers, true).unwrap();
+        let parsed: toml::Value = toml::from_str(&rendered).unwrap();
+        assert!(parsed.get("injected").is_none());
+        let entry = &parsed["mcp_servers"]["bad.key\n[injected]"];
+        assert_eq!(entry["command"].as_str(), Some("npx"));
+        assert_eq!(entry["args"][1].as_str(), Some("日本語"));
+    }
+
+    #[test]
+    fn windows_defaults_to_cow_or_hardlink_for_all_targets() {
+        for target in ["claude-code", "codex", "antigravity", "vscode", "cursor"] {
+            assert_eq!(
+                default_skill_link_strategy(target, true),
+                LinkStrategy::CowOrHardlink
+            );
+        }
+        assert_eq!(
+            default_skill_link_strategy("vscode", false),
+            LinkStrategy::CowOrHardlink
+        );
+        assert_eq!(
+            default_skill_link_strategy("claude-code", false),
+            LinkStrategy::Symlink
+        );
+    }
+
+    #[test]
+    fn non_trampoline_secret_delivery_emits_env_refs_and_warning() {
+        let dir = tempdir().unwrap();
+        let mut manifest = sample_manifest();
+        manifest.targets.secret_delivery = Some("env".to_string());
+
+        let report =
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
+                .unwrap();
+        assert!(!report.capability_warnings.is_empty());
+
+        let claude_mcp: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude_mcp["mcpServers"]["github"]["env"]["GITHUB_TOKEN"],
+            "${GITHUB_TOKEN}"
+        );
+
+        let vscode_mcp: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            vscode_mcp["servers"]["github"]["env"]["GITHUB_TOKEN"],
+            "${env:GITHUB_TOKEN}"
+        );
+
+        let codex_toml: toml::Value = toml::from_str(
+            &std::fs::read_to_string(dir.path().join(".codex/config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            codex_toml["mcp_servers"]["github"]["env_vars"][0].as_str(),
+            Some("GITHUB_TOKEN")
         );
     }
 }

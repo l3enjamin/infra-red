@@ -1,28 +1,35 @@
 //! Ticket `IR-101`: `infra-red.toml` schema, local override merging, secret-leak guardrails,
 //! and comment-preserving edits via `toml_edit`.
 
-use ir_core::{IrError, IrResult};
+use ir_core::{IrError, IrResult, write_file_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Literal token prefixes that strongly indicate a hardcoded secret rather than a logical keyring path.
-const PLAINTEXT_SECRET_PREFIXES: &[&str] = &[
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "github_pat_",
-    "sk-",
-    "sk_live_",
-    "sk_test_",
-    "AIza",
-    "xoxb-",
-    "xoxp-",
-    "AKIA",
-    "ASIA",
+/// Literal token prefixes paired with a minimum total length to avoid short-prefix false positives.
+const PLAINTEXT_SECRET_PREFIXES: &[(&str, usize)] = &[
+    ("ghp_", 12),
+    ("gho_", 12),
+    ("ghu_", 12),
+    ("ghs_", 12),
+    ("github_pat_", 19),
+    ("sk-", 12),
+    ("sk_live_", 16),
+    ("sk_test_", 16),
+    ("AIza", 20),
+    ("xoxb-", 13),
+    ("xoxp-", 13),
+    ("xoxa-", 13),
+    ("xoxr-", 13),
+    ("hf_", 10),
+    ("glpat-", 12),
+    ("npm_", 10),
+    ("pypi-", 12),
 ];
+
+/// Maximum length for manifest resource names (matches agentskills.io 64-char limit).
+pub const MAX_MANIFEST_NAME_LEN: usize = 64;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectManifest {
@@ -80,6 +87,8 @@ pub struct McpServerSpec {
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub mcp_spec: Option<String>,
     #[serde(default)]
@@ -120,12 +129,139 @@ pub struct TargetsConfig {
     pub secret_delivery: Option<String>,
 }
 
-/// Returns `true` if `value` matches a known plaintext credential prefix.
+/// Returns `true` if `name` is a safe, canonical manifest identifier matching `^[a-z0-9][a-z0-9-]*$`
+/// (1..=64 ASCII characters). Prevents path traversal and TOML key injection.
+pub fn is_valid_manifest_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_MANIFEST_NAME_LEN {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Sanitizes an arbitrary external server or skill name (e.g. from `.mcp.json`) into a valid
+/// manifest identifier matching `^[a-z0-9][a-z0-9-]*$`.
+pub fn sanitize_manifest_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_MANIFEST_NAME_LEN));
+    let mut prev_hyphen = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            out.push(lower);
+            prev_hyphen = false;
+        } else if !out.is_empty() && !prev_hyphen {
+            out.push('-');
+            prev_hyphen = true;
+        }
+        if out.len() >= MAX_MANIFEST_NAME_LEN {
+            break;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    }
+}
+
+/// Returns `true` if an environment variable or HTTP header name strongly suggests a credential.
+pub fn is_secret_env_name(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "AUTHORIZATION",
+        "AUTH_HEADER",
+        "CREDENTIAL",
+        "BEARER",
+    ]
+    .iter()
+    .any(|needle| upper.contains(needle))
+}
+
+/// Returns `true` if `value` matches a known plaintext credential format, AWS access key shape,
+/// Bearer token, or URL with embedded password credentials.
 pub fn looks_like_plaintext_secret(value: &str) -> bool {
     let trimmed = value.trim();
-    PLAINTEXT_SECRET_PREFIXES
+    if trimmed.is_empty() || is_template_placeholder(trimmed) {
+        return false;
+    }
+
+    if PLAINTEXT_SECRET_PREFIXES
         .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+        .any(|(prefix, min_len)| trimmed.starts_with(prefix) && trimmed.len() >= *min_len)
+    {
+        return true;
+    }
+
+    if is_aws_access_key(trimmed) {
+        return true;
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+    {
+        let token = rest.trim();
+        if token.len() >= 8 && !is_template_placeholder(token) {
+            return true;
+        }
+    }
+
+    has_embedded_url_credentials(trimmed)
+}
+
+/// Returns `true` if `value` itself or an embedded flag value (e.g. `--token=ghp_...`) looks like
+/// a plaintext secret.
+pub fn contains_plaintext_secret(value: &str) -> bool {
+    if looks_like_plaintext_secret(value) {
+        return true;
+    }
+    if let Some((_, rhs)) = value.split_once('=')
+        && looks_like_plaintext_secret(rhs)
+    {
+        return true;
+    }
+    value.split_whitespace().any(looks_like_plaintext_secret)
+}
+
+fn is_template_placeholder(s: &str) -> bool {
+    (s.starts_with("${") && s.ends_with('}'))
+        || (s.starts_with('$') && s.len() > 1 && !s.contains(char::is_whitespace))
+}
+
+/// AWS IAM access keys are strictly 20 uppercase ASCII alphanumeric characters starting with
+/// `AKIA` (long-term) or `ASIA` (STS temporary). This avoids false positives on words like `ASIA`.
+fn is_aws_access_key(s: &str) -> bool {
+    s.len() == 20
+        && (s.starts_with("AKIA") || s.starts_with("ASIA"))
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn has_embedded_url_credentials(s: &str) -> bool {
+    if !s.contains("://") || !s.contains('@') {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(s) else {
+        return false;
+    };
+    matches!(parsed.password(), Some(pass) if !pass.is_empty() && !is_template_placeholder(pass))
 }
 
 impl ProjectManifest {
@@ -140,10 +276,15 @@ impl ProjectManifest {
         Ok(manifest)
     }
 
-    /// Loads `infra-red.toml` and merges optional machine-local overrides from `infra-red.local.toml`.
-    pub fn load_with_local_override(project_root: &Path) -> IrResult<Self> {
+    /// Loads committed `infra-red.toml` and returns `(base, merged)` where `merged` incorporates
+    /// optional machine-local overrides from `infra-red.local.toml`.
+    ///
+    /// Use `base` for lockfile digest computation/verification so gitignored local overlays never
+    /// cause `--frozen` drift across machines.
+    pub fn load_base_and_merged(project_root: &Path) -> IrResult<(Self, Self)> {
         let manifest_path = project_root.join("infra-red.toml");
-        let mut base = Self::from_file(&manifest_path)?;
+        let base = Self::from_file(&manifest_path)?;
+        let mut merged = base.clone();
 
         let local_path = project_root.join("infra-red.local.toml");
         if local_path.exists() {
@@ -156,35 +297,41 @@ impl ProjectManifest {
 
             if let Some(env) = local.env {
                 if env.isolation.is_some() {
-                    base.env.isolation = env.isolation;
+                    merged.env.isolation = env.isolation;
                 }
                 if env.default_runtime.is_some() {
-                    base.env.default_runtime = env.default_runtime;
+                    merged.env.default_runtime = env.default_runtime;
                 }
                 if env.sandbox_profile.is_some() {
-                    base.env.sandbox_profile = env.sandbox_profile;
+                    merged.env.sandbox_profile = env.sandbox_profile;
                 }
             }
-            base.runtimes.extend(local.runtimes);
-            base.mcp.extend(local.mcp);
-            base.skills.extend(local.skills);
-            base.plugins.extend(local.plugins);
-            base.profiles.extend(local.profiles);
+            merged.runtimes.extend(local.runtimes);
+            merged.mcp.extend(local.mcp);
+            merged.skills.extend(local.skills);
+            merged.plugins.extend(local.plugins);
+            merged.profiles.extend(local.profiles);
             if let Some(targets) = local.targets {
                 if !targets.enabled.is_empty() {
-                    base.targets.enabled = targets.enabled;
+                    merged.targets.enabled = targets.enabled;
                 }
                 if targets.secret_delivery.is_some() {
-                    base.targets.secret_delivery = targets.secret_delivery;
+                    merged.targets.secret_delivery = targets.secret_delivery;
                 }
             }
-            base.validate(&local_path)?;
+            merged.validate(&local_path)?;
         }
 
-        Ok(base)
+        Ok((base, merged))
     }
 
-    /// Validates schema version and rejects plaintext credentials inside `[mcp.<name>.secrets]` or `env`.
+    /// Loads `infra-red.toml` and merges optional machine-local overrides from `infra-red.local.toml`.
+    pub fn load_with_local_override(project_root: &Path) -> IrResult<Self> {
+        Self::load_base_and_merged(project_root).map(|(_, merged)| merged)
+    }
+
+    /// Validates schema version, resource names (anti-path-traversal / anti-TOML-injection),
+    /// and rejects plaintext credentials across `secrets`, `env`, `headers`, `args`, and `url`.
     pub fn validate(&self, path: &Path) -> IrResult<()> {
         if self.project.schema_version != 1 {
             return Err(IrError::Manifest {
@@ -201,6 +348,26 @@ impl ProjectManifest {
                 message: "`project.name` must not be empty".to_string(),
             });
         }
+
+        for (kind, name) in self
+            .mcp
+            .keys()
+            .map(|k| ("mcp", k.as_str()))
+            .chain(self.skills.keys().map(|k| ("skills", k.as_str())))
+            .chain(self.plugins.keys().map(|k| ("plugins", k.as_str())))
+            .chain(self.runtimes.keys().map(|k| ("runtimes", k.as_str())))
+            .chain(self.profiles.keys().map(|k| ("profiles", k.as_str())))
+        {
+            if !is_valid_manifest_name(name) {
+                return Err(IrError::Manifest {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "invalid {kind} name `{name}`: must match ^[a-z0-9][a-z0-9-]*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
+                    ),
+                });
+            }
+        }
+
         for (server_name, spec) in &self.mcp {
             for (env_key, logical_ref) in &spec.secrets {
                 if looks_like_plaintext_secret(logical_ref) {
@@ -221,6 +388,32 @@ impl ProjectManifest {
                         ),
                     });
                 }
+            }
+            for (header_key, val) in &spec.headers {
+                if looks_like_plaintext_secret(val) {
+                    return Err(IrError::PlaintextSecretDetected {
+                        key: format!("mcp.{server_name}.headers.{header_key}"),
+                        hint: format!(
+                            "remove plaintext credential from HTTP header `{header_key}` and store it via `ir secret set`"
+                        ),
+                    });
+                }
+            }
+            for (idx, arg) in spec.args.iter().enumerate() {
+                if contains_plaintext_secret(arg) {
+                    return Err(IrError::PlaintextSecretDetected {
+                        key: format!("mcp.{server_name}.args[{idx}]"),
+                        hint: "remove plaintext credential from command arguments and pass it via `[mcp.<name>.secrets]`".to_string(),
+                    });
+                }
+            }
+            if let Some(url) = &spec.url
+                && looks_like_plaintext_secret(url)
+            {
+                return Err(IrError::PlaintextSecretDetected {
+                    key: format!("mcp.{server_name}.url"),
+                    hint: "remove embedded credentials from URL and supply authentication via `[mcp.<name>.secrets]`".to_string(),
+                });
             }
         }
         Ok(())
@@ -280,6 +473,15 @@ struct PartialLocalOverlay {
 
 /// Inserts or updates `[mcp.<name>]` in `infra-red.toml` while preserving existing user comments.
 pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) -> IrResult<()> {
+    if !is_valid_manifest_name(name) {
+        return Err(IrError::Manifest {
+            path: manifest_path.to_path_buf(),
+            message: format!(
+                "invalid mcp name `{name}`: must match ^[a-z0-9][a-z0-9-]*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
+            ),
+        });
+    }
+
     let raw = std::fs::read_to_string(manifest_path)?;
     let mut doc = raw
         .parse::<toml_edit::DocumentMut>()
@@ -313,6 +515,20 @@ pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) 
     if let Some(url) = &spec.url {
         entry["url"] = toml_edit::value(url.as_str());
     }
+    if !spec.headers.is_empty() {
+        let mut inline = toml_edit::InlineTable::new();
+        for (k, v) in &spec.headers {
+            inline.insert(k, v.as_str().into());
+        }
+        entry["headers"] = toml_edit::value(inline);
+    }
+    if !spec.env.is_empty() {
+        let mut inline = toml_edit::InlineTable::new();
+        for (k, v) in &spec.env {
+            inline.insert(k, v.as_str().into());
+        }
+        entry["env"] = toml_edit::value(inline);
+    }
     if !spec.secrets.is_empty() {
         let mut inline = toml_edit::InlineTable::new();
         for (k, v) in &spec.secrets {
@@ -322,7 +538,7 @@ pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) 
     }
 
     doc["mcp"][name] = toml_edit::Item::Table(entry);
-    std::fs::write(manifest_path, doc.to_string())?;
+    write_file_atomic(manifest_path, doc.to_string())?;
     Ok(())
 }
 
@@ -375,16 +591,60 @@ default_runtime = "codex"
         )
         .unwrap();
 
-        let merged = ProjectManifest::load_with_local_override(dir.path()).unwrap();
+        let (base, merged) = ProjectManifest::load_base_and_merged(dir.path()).unwrap();
+        assert_eq!(base.env.default_runtime.as_deref(), Some("claude"));
         assert_eq!(merged.project.name, "payments-api");
         assert_eq!(merged.env.default_runtime.as_deref(), Some("codex"));
         assert!(merged.mcp.contains_key("memory"));
+        assert_ne!(
+            base.canonical_digest().unwrap(),
+            merged.canonical_digest().unwrap()
+        );
     }
 
     #[test]
-    fn rejects_plaintext_secret_in_manifest() {
+    fn rejects_path_traversal_and_invalid_manifest_names() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("infra-red.toml");
+        std::fs::write(
+            &path,
+            r#"
+[project]
+name = "demo"
+schema_version = 1
+
+[skills."../../escape"]
+source = "path:local-skills/escape"
+"#,
+        )
+        .unwrap();
+
+        let err = ProjectManifest::from_file(&path).unwrap_err();
+        assert!(matches!(err, IrError::Manifest { .. }));
+
+        std::fs::write(
+            &path,
+            r#"
+[project]
+name = "demo"
+schema_version = 1
+
+[mcp."bad.name"]
+source = "npm:demo"
+transport = "stdio"
+"#,
+        )
+        .unwrap();
+        let err = ProjectManifest::from_file(&path).unwrap_err();
+        assert!(matches!(err, IrError::Manifest { .. }));
+    }
+
+    #[test]
+    fn rejects_plaintext_secrets_across_secrets_env_headers_args_and_url() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("infra-red.toml");
+
+        // 1. Plaintext in secrets
         std::fs::write(
             &path,
             r#"
@@ -399,9 +659,89 @@ secrets = { GITHUB_TOKEN = "ghp_1234567890abcdef" }
 "#,
         )
         .unwrap();
+        assert!(matches!(
+            ProjectManifest::from_file(&path),
+            Err(IrError::PlaintextSecretDetected { .. })
+        ));
 
-        let err = ProjectManifest::from_file(&path).unwrap_err();
-        assert!(matches!(err, IrError::PlaintextSecretDetected { .. }));
+        // 2. Plaintext in HTTP header (Bearer)
+        std::fs::write(
+            &path,
+            r#"
+[project]
+name = "demo"
+schema_version = 1
+
+[mcp.api]
+source = "registry:example/api"
+transport = "streamable-http"
+url = "https://api.example.com/mcp"
+headers = { Authorization = "Bearer glpat-1234567890abcdef" }
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ProjectManifest::from_file(&path),
+            Err(IrError::PlaintextSecretDetected { .. })
+        ));
+
+        // 3. Plaintext in CLI args
+        std::fs::write(
+            &path,
+            r#"
+[project]
+name = "demo"
+schema_version = 1
+
+[mcp.hf]
+source = "npm:hf-mcp"
+transport = "stdio"
+command = "npx"
+args = ["--token=hf_1234567890abcdef"]
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ProjectManifest::from_file(&path),
+            Err(IrError::PlaintextSecretDetected { .. })
+        ));
+
+        // 4. Embedded credentials in URL
+        std::fs::write(
+            &path,
+            r#"
+[project]
+name = "demo"
+schema_version = 1
+
+[mcp.db]
+source = "registry:example/db"
+transport = "streamable-http"
+url = "https://admin:supersecret@db.example.com/mcp"
+"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ProjectManifest::from_file(&path),
+            Err(IrError::PlaintextSecretDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn secret_detection_avoids_asia_false_positive_and_catches_new_prefixes() {
+        assert!(!looks_like_plaintext_secret("ASIA"));
+        assert!(!looks_like_plaintext_secret("ASIA-PACIFIC"));
+        assert!(looks_like_plaintext_secret("ASIAIOSFODNN7EXAMPLE"));
+        assert!(looks_like_plaintext_secret("AKIAIOSFODNN7EXAMPLE"));
+        assert!(looks_like_plaintext_secret("hf_abcdefghijklmnop"));
+        assert!(looks_like_plaintext_secret("glpat-1234567890abcdef"));
+        assert!(looks_like_plaintext_secret("npm_1234567890abcdef"));
+        assert!(looks_like_plaintext_secret(
+            "https://user:s3cr3t@example.com/api"
+        ));
+        assert!(!looks_like_plaintext_secret("https://example.com/api"));
+        assert!(is_secret_env_name("DB_PASSWORD"));
+        assert!(is_secret_env_name("Authorization"));
     }
 
     #[test]
@@ -424,6 +764,7 @@ secrets = { GITHUB_TOKEN = "ghp_1234567890abcdef" }
                 "@modelcontextprotocol/server-memory".to_string(),
             ],
             url: None,
+            headers: BTreeMap::new(),
             env: BTreeMap::new(),
             mcp_spec: None,
             secrets: BTreeMap::new(),

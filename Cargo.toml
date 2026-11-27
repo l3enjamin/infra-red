@@ -45,6 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Serialization, Schemas & Errors
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+serde_yaml_ng = "0.10"
 schemars = "1.0"
 thiserror = "2"
 anyhow = "1.0"

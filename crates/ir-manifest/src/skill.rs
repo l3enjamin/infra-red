@@ -1,5 +1,6 @@
 //! Ticket `IR-102`: `SKILL.md` frontmatter parser and agentskills.io specification linter.
 
+use crate::manifest::is_valid_manifest_name;
 use ir_core::{IrError, IrResult};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -25,11 +26,45 @@ pub enum SkillWarning {
     },
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RawSkillFrontmatter {
+    name: Option<String>,
+    description: Option<String>,
+    license: Option<String>,
+    compatibility: Option<String>,
+    #[serde(rename = "allowed-tools", alias = "allowed_tools", default)]
+    allowed_tools: Option<AllowedToolsField>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AllowedToolsField {
+    List(Vec<String>),
+    Delimited(String),
+}
+
+impl AllowedToolsField {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::List(items) => items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            Self::Delimited(raw) => raw
+                .split([',', ' '])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        }
+    }
+}
+
 /// Validates a `SKILL.md` directory against the agentskills.io specification:
 /// - `SKILL.md` must exist with YAML frontmatter delimited by `---`
-/// - `name`: 1..=64 chars, lowercase ASCII alphanumeric + hyphens, must match parent directory name
-/// - `description`: 1..=1024 chars
-/// - `compatibility`: optional, <= 500 chars
+/// - `name`: 1..=64 chars, `^[a-z0-9][a-z0-9-]*$`, must match parent directory name
+/// - `description`: 1..=1024 Unicode scalar values (chars)
+/// - `compatibility`: optional, <= 500 Unicode scalar values (chars)
 /// - Emits a non-fatal warning if `SKILL.md` exceeds 500 lines
 pub fn parse_and_validate_skill_dir(
     skill_dir: &Path,
@@ -48,57 +83,49 @@ pub fn parse_and_validate_skill_dir(
         reason: "SKILL.md must begin with YAML frontmatter delimited by `---`".to_string(),
     })?;
 
-    let mut name: Option<String> = None;
-    let mut description: Option<String> = None;
-    let mut license: Option<String> = None;
-    let mut compatibility: Option<String> = None;
-    let mut allowed_tools: Vec<String> = Vec::new();
+    let parsed: RawSkillFrontmatter = if frontmatter.trim().is_empty() {
+        RawSkillFrontmatter::default()
+    } else {
+        serde_yaml_ng::from_str(frontmatter).map_err(|err| IrError::InvalidSkill {
+            path: skill_file.clone(),
+            reason: format!("invalid YAML frontmatter: {err}"),
+        })?
+    };
 
-    for line in frontmatter.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some((raw_key, raw_val)) = trimmed.split_once(':') {
-            let key = raw_key.trim();
-            let val = unquote(raw_val.trim());
-            match key {
-                "name" => name = Some(val),
-                "description" => description = Some(val),
-                "license" => license = Some(val),
-                "compatibility" => compatibility = Some(val),
-                "allowed-tools" | "allowed_tools" => {
-                    allowed_tools = val
-                        .trim_matches(|c| c == '[' || c == ']')
-                        .split([',', ' '])
-                        .map(|s| unquote(s.trim()))
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                }
-                _ => {}
-            }
-        }
-    }
+    let name = parsed
+        .name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| IrError::InvalidSkill {
+            path: skill_file.clone(),
+            reason: "frontmatter missing required `name` field".to_string(),
+        })?;
+    let description = parsed
+        .description
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| IrError::InvalidSkill {
+            path: skill_file.clone(),
+            reason: "frontmatter missing required `description` field".to_string(),
+        })?;
+    let license = parsed
+        .license
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let compatibility = parsed
+        .compatibility
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let allowed_tools = parsed
+        .allowed_tools
+        .map(AllowedToolsField::into_vec)
+        .unwrap_or_default();
 
-    let name = name.ok_or_else(|| IrError::InvalidSkill {
-        path: skill_file.clone(),
-        reason: "frontmatter missing required `name` field".to_string(),
-    })?;
-    let description = description.ok_or_else(|| IrError::InvalidSkill {
-        path: skill_file.clone(),
-        reason: "frontmatter missing required `description` field".to_string(),
-    })?;
-
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
+    if !is_valid_manifest_name(&name) {
         return Err(IrError::InvalidSkill {
             path: skill_file.clone(),
             reason: format!(
-                "invalid skill name `{name}`: must be 1..=64 lowercase alphanumeric or hyphen characters"
+                "invalid skill name `{name}`: must be 1..=64 chars matching ^[a-z0-9][a-z0-9-]*$"
             ),
         });
     }
@@ -112,7 +139,8 @@ pub fn parse_and_validate_skill_dir(
         });
     }
 
-    if description.is_empty() || description.len() > 1024 {
+    let desc_chars = description.chars().count();
+    if desc_chars == 0 || desc_chars > 1024 {
         return Err(IrError::InvalidSkill {
             path: skill_file.clone(),
             reason: "skill `description` must be 1..=1024 characters".to_string(),
@@ -120,7 +148,7 @@ pub fn parse_and_validate_skill_dir(
     }
 
     if let Some(compat) = &compatibility
-        && compat.len() > 500
+        && compat.chars().count() > 500
     {
         return Err(IrError::InvalidSkill {
             path: skill_file,
@@ -149,14 +177,25 @@ pub fn parse_and_validate_skill_dir(
     ))
 }
 
+/// Extracts YAML frontmatter delimited by exact `---` lines (and optional `...` terminator).
+/// Does not confuse `----` with a delimiter and handles empty frontmatter (`---\n---`).
 fn extract_frontmatter(doc: &str) -> Option<&str> {
-    let rest = doc.strip_prefix("---\n")?;
-    let end = rest.find("\n---")?;
-    Some(&rest[..end])
-}
+    let mut lines = doc.split_inclusive('\n');
+    let first = lines.next()?;
+    if first.trim_end_matches(['\n', '\r', ' ', '\t']) != "---" {
+        return None;
+    }
 
-fn unquote(val: &str) -> String {
-    val.trim_matches(|c| c == '"' || c == '\'').to_string()
+    let start = first.len();
+    let mut offset = start;
+    for line in lines {
+        let trimmed = line.trim_end_matches(['\n', '\r', ' ', '\t']);
+        if trimmed == "---" || trimmed == "..." {
+            return Some(&doc[start..offset]);
+        }
+        offset += line.len();
+    }
+    None
 }
 
 #[cfg(test)]
@@ -179,6 +218,81 @@ mod tests {
         assert_eq!(meta.name, "rust-security-audit");
         assert_eq!(meta.allowed_tools, vec!["bash", "read_file"]);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn parses_multiline_description_and_ignores_nested_metadata_name() {
+        let root = tempdir().unwrap();
+        let skill_dir = root.path().join("yaml-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            r#"---
+name: yaml-skill
+description: >
+  Audits Rust workspaces and checks
+  for security regressions.
+metadata:
+  name: nested-must-not-overwrite
+  note: "----"
+allowed-tools: bash read_file
+---
+# Body
+"#,
+        )
+        .unwrap();
+
+        let (meta, warnings) = parse_and_validate_skill_dir(&skill_dir).unwrap();
+        assert_eq!(meta.name, "yaml-skill");
+        assert_eq!(
+            meta.description,
+            "Audits Rust workspaces and checks for security regressions."
+        );
+        assert_eq!(meta.allowed_tools, vec!["bash", "read_file"]);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn counts_description_and_compatibility_by_chars_not_bytes() {
+        let root = tempdir().unwrap();
+        let skill_dir = root.path().join("cjk-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        // 500 CJK chars = 1500 UTF-8 bytes (> 1024 bytes, <= 1024 chars)
+        let cjk_desc = "技".repeat(500);
+        let cjk_compat = "兼".repeat(400);
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!(
+                "---\nname: cjk-skill\ndescription: {cjk_desc}\ncompatibility: {cjk_compat}\n---\n"
+            ),
+        )
+        .unwrap();
+
+        let (meta, _) = parse_and_validate_skill_dir(&skill_dir).unwrap();
+        assert_eq!(meta.description.chars().count(), 500);
+        assert_eq!(meta.compatibility.as_deref().unwrap().chars().count(), 400);
+
+        // 1025 CJK chars must be rejected
+        let too_long = "技".repeat(1025);
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            format!("---\nname: cjk-skill\ndescription: {too_long}\n---\n"),
+        )
+        .unwrap();
+        assert!(matches!(
+            parse_and_validate_skill_dir(&skill_dir),
+            Err(IrError::InvalidSkill { .. })
+        ));
+    }
+
+    #[test]
+    fn extract_frontmatter_handles_empty_and_four_hyphens() {
+        assert_eq!(extract_frontmatter("---\n---\nbody"), Some(""));
+        assert_eq!(
+            extract_frontmatter("---\nname: demo\n----\ndescription: ok\n---\n"),
+            Some("name: demo\n----\ndescription: ok\n")
+        );
+        assert_eq!(extract_frontmatter("----\nname: demo\n---\n"), None);
     }
 
     #[test]

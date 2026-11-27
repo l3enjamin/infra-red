@@ -44,7 +44,7 @@ impl Lockfile {
         let content = format!(
             "# Managed by infra-red. Do not edit manually. Commit to version control.\n{body}"
         );
-        std::fs::write(path, content)?;
+        ir_core::write_file_atomic(path, content)?;
         Ok(())
     }
 
