@@ -5,7 +5,7 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ---
 
-## Phase 1A: Quick-Win MVP (Start Here — Parallelizable)
+## Phase 1A: Quick-Win MVP (Completed)
 
 ### `IR-101`: `infra-red.toml` & `infra-red.lock` Parser + `toml_edit` Editor
 - **Crate**: `crates/ir-manifest` (`src/manifest.rs`, `src/lockfile.rs`)
@@ -60,7 +60,7 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 - **Verify**: `cargo test -p infra-red`
 
 ### `IR-107`: Primary CLI (`ir init`, `ir sync`)
-- **Crate**: `crates/infra-red` (`src/main.rs` + `src/commands/`)
+- **Crate**: `crates/infra-red` (`src/main.rs`)
 - **Depends On**: `IR-104`, `IR-105`
 - **Tasks**:
   1. Implement `ir init` (creates starter `infra-red.toml`, updates `.gitignore`).
@@ -69,11 +69,11 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ---
 
-## Phase 1B: CAS, Remote Fetchers & PubGrub SAT Solver
+## Phase 1B: CAS, Remote Fetchers & PubGrub SAT Solver (Completed)
 
-- **`IR-108` (`crates/ir-store`)**: Implement versioned `v1` CAS under `etcetera` cache dirs, pure-Rust `gix` Git fetcher with 40-char SHA pinning + `subdir` extraction, and Official MCP Registry HTTP client (`server.json`).
-- **`IR-109` (`crates/ir-resolver`)**: Implement `pubgrub::solver::DependencyProvider` with host virtual packages (`__os`, `__arch`, `__agent_*`, `__mcp_spec`, `__sandbox`) and human-readable conflict diagnostics.
-- **`IR-110` (`crates/infra-red`)**: Wire `ir add`, `ir remove`, and `ir trust` quarantine approval workflow.
+- **`IR-108` (`crates/ir-store`)**: Implemented versioned `v1` CAS (`CasStore` under `etcetera` cache dirs / `IR_CAS_DIR`), pure-Rust `gix` Git fetcher with mandatory 40-char SHA pinning + `subdir` extraction (`GitArtifactSource`), and Official MCP Registry HTTP client (`McpRegistrySource` / `server.json`).
+- **`IR-109` (`crates/ir-resolver`)**: Implemented `pubgrub::solver::DependencyProvider` with host virtual packages (`__os`, `__arch`, `__agent_*`, `__mcp_spec`, `__sandbox`) and human-readable conflict diagnostics (`IrError::ResolutionConflict`).
+- **`IR-110` (`crates/ir-manifest`, `crates/ir-targets`, `crates/infra-red`)**: Wired `ir add`, `ir remove`, `ir trust` quarantine approval for MCP servers and plugin lifecycle hooks, and `ir sync --frozen` CAS SHA-256 integrity verification.
 
 ---
 

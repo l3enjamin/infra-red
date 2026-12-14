@@ -2,13 +2,16 @@
 //! Google Antigravity (`agy`), VS Code Copilot, and Cursor.
 
 use crate::drift::TargetHashState;
+use crate::trust::TrustedMcpState;
 use async_trait::async_trait;
 use ir_core::{
     ArtifactKind, IrError, IrResult, ReconcileReport, ResolvedArtifact, TargetAdapter,
     write_file_atomic,
 };
+use ir_manifest::lockfile::Lockfile;
 use ir_manifest::manifest::{McpServerSpec, ProjectManifest, is_valid_manifest_name};
-use ir_store::{LinkStrategy, materialize_tree};
+use ir_manifest::plugin::parse_plugin_dir;
+use ir_store::{CasStore, LinkStrategy, materialize_tree};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -174,6 +177,16 @@ pub fn project_manifest_to_targets(
 
     let canonical_root = std::fs::canonicalize(project_root)?;
     let mut state = TargetHashState::load(project_root)?;
+    let trust_state = TrustedMcpState::load(project_root)?;
+    let lockfile = {
+        let lock_path = project_root.join("infra-red.lock");
+        if lock_path.exists() {
+            Lockfile::from_file(&lock_path).ok()
+        } else {
+            None
+        }
+    };
+    let cas = CasStore::default_store().ok();
     let mut report = ReconcileReport::default();
 
     for (name, spec) in &mcp_servers {
@@ -219,12 +232,13 @@ pub fn project_manifest_to_targets(
         manifest.targets.enabled.clone()
     };
 
+    let mut quarantined_plugins = BTreeSet::new();
     let mut seen_targets = BTreeSet::new();
     for target in &enabled {
         let Some(canonical) = canonical_target_id(target) else {
-            report.capability_warnings.push(format!(
-                "target `{target}` is not yet supported in Phase 1A projection (skipped)"
-            ));
+            report
+                .capability_warnings
+                .push(format!("target `{target}` is not yet supported (skipped)"));
             continue;
         };
         if !seen_targets.insert(canonical) {
@@ -248,41 +262,20 @@ pub fn project_manifest_to_targets(
             report.files_written.push(path);
         }
 
-        // Materialize any local `path:` skills into the target's skill directory with
-        // path-escape checks and independent drift protection.
+        // Materialize local `path:` or CAS-cached `git:` skills with path-escape and drift checks.
         let strategy = default_skill_link_strategy(canonical, cfg!(windows));
         for (skill_name, spec) in &skills {
-            let Some(rel_src) = spec.source.strip_prefix("path:") else {
+            let Some(src_dir) = resolve_source_dir(
+                project_root,
+                &canonical_root,
+                &format!("skill:{skill_name}"),
+                &spec.source,
+                lockfile.as_ref(),
+                cas.as_ref(),
+            )?
+            else {
                 continue;
             };
-            let rel_path = Path::new(rel_src);
-            if rel_path.is_absolute() {
-                return Err(IrError::Manifest {
-                    path: project_root.join("infra-red.toml"),
-                    message: format!(
-                        "skill `{skill_name}` path source `{rel_src}` must be relative to the project root"
-                    ),
-                });
-            }
-            let src_dir = project_root.join(rel_path);
-            if std::fs::symlink_metadata(&src_dir).is_err() {
-                continue;
-            }
-            let canonical_src =
-                std::fs::canonicalize(&src_dir).map_err(|err| IrError::Manifest {
-                    path: project_root.join("infra-red.toml"),
-                    message: format!(
-                        "failed to resolve skill `{skill_name}` source `{rel_src}`: {err}"
-                    ),
-                })?;
-            if !canonical_src.starts_with(&canonical_root) {
-                return Err(IrError::Manifest {
-                    path: project_root.join("infra-red.toml"),
-                    message: format!(
-                        "skill `{skill_name}` path source `{rel_src}` escapes project root"
-                    ),
-                });
-            }
 
             let dst_dir = skill_destination(canonical, project_root, skill_name)?;
             if !options.force && state.has_manual_drift(project_root, &dst_dir)? {
@@ -290,10 +283,59 @@ pub fn project_manifest_to_targets(
                 continue;
             }
             if !options.dry_run {
-                materialize_tree(&canonical_src, &dst_dir, strategy)?;
+                materialize_tree(&src_dir, &dst_dir, strategy)?;
                 state.record(project_root, &dst_dir)?;
             }
             report.files_written.push(dst_dir);
+        }
+
+        // Materialize plugins only after verifying quarantine/trust for lifecycle hooks & commands.
+        if matches!(canonical, "antigravity" | "claude-code" | "cursor") {
+            for (plugin_name, spec) in &manifest.plugins {
+                let Some(src_dir) = resolve_source_dir(
+                    project_root,
+                    &canonical_root,
+                    &format!("plugin:{plugin_name}"),
+                    &spec.source,
+                    lockfile.as_ref(),
+                    cas.as_ref(),
+                )?
+                else {
+                    continue;
+                };
+
+                if let Ok(parsed_plugin) = parse_plugin_dir(&src_dir) {
+                    if trust_state
+                        .verify_plugin_trusted(plugin_name, &parsed_plugin)
+                        .is_err()
+                    {
+                        if quarantined_plugins.insert(plugin_name.clone()) {
+                            report.capability_warnings.push(format!(
+                                "Quarantined plugin `{plugin_name}` (contains {} hook(s) and {} embedded MCP server(s)): inspect and run `ir trust plugin:{plugin_name}` to project",
+                                parsed_plugin.hooks.len(),
+                                parsed_plugin.mcp_servers.len()
+                            ));
+                        }
+                        continue;
+                    }
+                    if canonical == "cursor" && !parsed_plugin.hooks.is_empty() {
+                        report.capability_warnings.push(format!(
+                            "Plugin `{plugin_name}` declares Claude/Antigravity lifecycle hooks which Cursor does not execute"
+                        ));
+                    }
+                }
+
+                let dst_dir = plugin_destination(canonical, project_root, plugin_name)?;
+                if !options.force && state.has_manual_drift(project_root, &dst_dir)? {
+                    report.files_skipped_due_to_drift.push(dst_dir);
+                    continue;
+                }
+                if !options.dry_run {
+                    materialize_tree(&src_dir, &dst_dir, strategy)?;
+                    state.record(project_root, &dst_dir)?;
+                }
+                report.files_written.push(dst_dir);
+            }
         }
     }
 
@@ -302,6 +344,88 @@ pub fn project_manifest_to_targets(
     }
 
     Ok(report)
+}
+
+fn resolve_source_dir(
+    project_root: &Path,
+    canonical_root: &Path,
+    package_id: &str,
+    source: &str,
+    lockfile: Option<&Lockfile>,
+    cas: Option<&CasStore>,
+) -> IrResult<Option<PathBuf>> {
+    if let Some(rel_src) = source.strip_prefix("path:") {
+        let rel_path = Path::new(rel_src);
+        if rel_path.is_absolute() {
+            return Err(IrError::Manifest {
+                path: project_root.join("infra-red.toml"),
+                message: format!(
+                    "`{package_id}` path source `{rel_src}` must be relative to the project root"
+                ),
+            });
+        }
+        let src_dir = project_root.join(rel_path);
+        if std::fs::symlink_metadata(&src_dir).is_err() {
+            return Ok(None);
+        }
+        let canonical_src = std::fs::canonicalize(&src_dir).map_err(|err| IrError::Manifest {
+            path: project_root.join("infra-red.toml"),
+            message: format!("failed to resolve `{package_id}` source `{rel_src}`: {err}"),
+        })?;
+        if !canonical_src.starts_with(canonical_root) {
+            return Err(IrError::Manifest {
+                path: project_root.join("infra-red.toml"),
+                message: format!("`{package_id}` path source `{rel_src}` escapes project root"),
+            });
+        }
+        return Ok(Some(canonical_src));
+    }
+
+    if let (Some(lock), Some(cas_store)) = (lockfile, cas)
+        && let Some(locked) = lock.find_package(package_id)
+        && locked.integrity != "sha256:pending"
+        && let Ok(obj_path) = cas_store.object_path(&locked.integrity)
+        && obj_path.exists()
+    {
+        return Ok(Some(obj_path));
+    }
+
+    Ok(None)
+}
+
+fn plugin_destination(
+    target_id: &str,
+    project_root: &Path,
+    plugin_name: &str,
+) -> IrResult<PathBuf> {
+    let clean_name = plugin_name.strip_prefix("plugin:").unwrap_or(plugin_name);
+    if !is_valid_manifest_name(clean_name) {
+        return Err(IrError::Manifest {
+            path: project_root.join("infra-red.toml"),
+            message: format!(
+                "refusing to materialize plugin with unsafe name `{clean_name}`: must match ^[a-z0-9]+(-[a-z0-9]+)*$"
+            ),
+        });
+    }
+    let path = match target_id {
+        "antigravity" | "agy" => project_root
+            .join(".agents")
+            .join("plugins")
+            .join(clean_name),
+        "claude-code" | "claude" => project_root
+            .join(".claude")
+            .join("plugins")
+            .join(clean_name),
+        "cursor" => project_root
+            .join(".cursor")
+            .join("plugins")
+            .join(clean_name),
+        _ => project_root
+            .join(".infrared")
+            .join("plugins")
+            .join(clean_name),
+    };
+    Ok(path)
 }
 
 fn skill_destination(target_id: &str, project_root: &Path, skill_name: &str) -> IrResult<PathBuf> {
@@ -965,6 +1089,63 @@ mod tests {
         assert_eq!(
             adapters[0].supported_artifact_kinds(),
             &[ArtifactKind::Skill]
+        );
+    }
+
+    #[test]
+    fn untrusted_plugin_with_hooks_is_quarantined_until_trusted() {
+        let dir = tempdir().unwrap();
+        let plugin_src = dir.path().join("plugins/sec-plugin");
+        std::fs::create_dir_all(plugin_src.join(".claude-plugin")).unwrap();
+        std::fs::create_dir_all(plugin_src.join("hooks")).unwrap();
+        std::fs::write(
+            plugin_src.join(".claude-plugin/plugin.json"),
+            r#"{"name":"sec-plugin","version":"0.1.0","hooks":{"PreToolUse":[{"command":"echo audit"}]}}"#,
+        )
+        .unwrap();
+
+        let mut manifest = ProjectManifest::default();
+        manifest.targets.enabled = vec!["claude-code".to_string()];
+        manifest.plugins.insert(
+            "sec-plugin".to_string(),
+            ir_manifest::manifest::PluginSpec {
+                source: "path:plugins/sec-plugin".to_string(),
+                rev: None,
+                trust_hooks: false,
+            },
+        );
+
+        let report_untrusted =
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
+                .unwrap();
+        assert!(
+            report_untrusted
+                .capability_warnings
+                .iter()
+                .any(|w| w.contains("Quarantined plugin `sec-plugin`"))
+        );
+        assert!(!dir.path().join(".claude/plugins/sec-plugin").exists());
+
+        let parsed = ir_manifest::plugin::parse_plugin_dir(&plugin_src).unwrap();
+        let mut trust_state = crate::TrustedMcpState::default();
+        trust_state.trust_plugin("sec-plugin", &parsed);
+        trust_state.save(dir.path()).unwrap();
+
+        let report_trusted =
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
+                .unwrap();
+        assert!(
+            report_trusted
+                .capability_warnings
+                .iter()
+                .all(|w| !w.contains("Quarantined")),
+            "unexpected quarantine warning after trust: {:?}",
+            report_trusted.capability_warnings
+        );
+        assert!(
+            dir.path()
+                .join(".claude/plugins/sec-plugin/.claude-plugin/plugin.json")
+                .exists()
         );
     }
 }

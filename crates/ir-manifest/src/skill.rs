@@ -69,6 +69,15 @@ impl AllowedToolsField {
 pub fn parse_and_validate_skill_dir(
     skill_dir: &Path,
 ) -> IrResult<(SkillMetadata, Vec<SkillWarning>)> {
+    parse_and_validate_skill_dir_for_name(skill_dir, None)
+}
+
+/// Validates a `SKILL.md` directory against the agentskills.io specification, optionally overriding
+/// the expected directory name (used for content-addressed CAS directories).
+pub fn parse_and_validate_skill_dir_for_name(
+    skill_dir: &Path,
+    expected_name: Option<&str>,
+) -> IrResult<(SkillMetadata, Vec<SkillWarning>)> {
     let skill_file = skill_dir.join("SKILL.md");
     let content = std::fs::read_to_string(&skill_file).map_err(|_| IrError::InvalidSkill {
         path: skill_file.clone(),
@@ -130,22 +139,34 @@ pub fn parse_and_validate_skill_dir(
         });
     }
 
-    let canonical_dir = std::fs::canonicalize(skill_dir).map_err(|err| IrError::InvalidSkill {
-        path: skill_file.clone(),
-        reason: format!("failed to canonicalize skill directory: {err}"),
-    })?;
-    let dir_name = canonical_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| IrError::InvalidSkill {
-            path: skill_file.clone(),
-            reason: "skill directory must have a valid UTF-8 directory name".to_string(),
-        })?;
-    if dir_name != name {
-        return Err(IrError::InvalidSkill {
-            path: skill_file.clone(),
-            reason: format!("skill name `{name}` must match parent directory name `{dir_name}`"),
-        });
+    if let Some(expected) = expected_name {
+        if expected != name {
+            return Err(IrError::InvalidSkill {
+                path: skill_file.clone(),
+                reason: format!("skill name `{name}` must match expected skill name `{expected}`"),
+            });
+        }
+    } else {
+        let canonical_dir =
+            std::fs::canonicalize(skill_dir).map_err(|err| IrError::InvalidSkill {
+                path: skill_file.clone(),
+                reason: format!("failed to canonicalize skill directory: {err}"),
+            })?;
+        let dir_name = canonical_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| IrError::InvalidSkill {
+                path: skill_file.clone(),
+                reason: "skill directory must have a valid UTF-8 directory name".to_string(),
+            })?;
+        if dir_name != name {
+            return Err(IrError::InvalidSkill {
+                path: skill_file.clone(),
+                reason: format!(
+                    "skill name `{name}` must match parent directory name `{dir_name}`"
+                ),
+            });
+        }
     }
 
     let desc_chars = description.chars().count();

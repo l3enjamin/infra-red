@@ -5,6 +5,7 @@
 
 use ir_core::{IrError, IrResult, write_file_atomic};
 use ir_manifest::manifest::McpServerSpec;
+use ir_manifest::plugin::CanonicalPlugin;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -14,6 +15,8 @@ use std::path::{Path, PathBuf};
 pub struct TrustedMcpState {
     #[serde(default)]
     pub servers: BTreeMap<String, TrustedMcpEntry>,
+    #[serde(default)]
+    pub plugins: BTreeMap<String, TrustedPluginEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +24,11 @@ pub struct TrustedMcpEntry {
     pub server_fingerprint: String,
     #[serde(default)]
     pub allowed_secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPluginEntry {
+    pub plugin_fingerprint: String,
 }
 
 impl TrustedMcpState {
@@ -114,6 +122,57 @@ impl TrustedMcpState {
                     package_id: format!("mcp:{server_name}"),
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Computes a deterministic SHA-256 fingerprint of a plugin's lifecycle hooks and embedded
+    /// MCP server declarations. Any change invalidates prior `ir trust` approval.
+    pub fn plugin_fingerprint(plugin: &CanonicalPlugin) -> String {
+        let bytes = serde_json::to_vec(&(&plugin.hooks, &plugin.mcp_servers)).unwrap_or_default();
+        let digest = Sha256::digest(&bytes);
+        let mut out = String::from("sha256:");
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Returns `true` if a plugin has lifecycle hooks or embedded MCP servers requiring `ir trust`.
+    pub fn plugin_requires_trust(plugin: &CanonicalPlugin) -> bool {
+        !plugin.hooks.is_empty() || !plugin.mcp_servers.is_empty()
+    }
+
+    /// Explicitly approves a plugin's lifecycle hooks and embedded MCP server declarations.
+    pub fn trust_plugin(&mut self, plugin_name: &str, plugin: &CanonicalPlugin) {
+        self.plugins.insert(
+            plugin_name.to_string(),
+            TrustedPluginEntry {
+                plugin_fingerprint: Self::plugin_fingerprint(plugin),
+            },
+        );
+    }
+
+    /// Verifies that `plugin_name` is either hook/command-free or explicitly trusted with a
+    /// matching fingerprint.
+    pub fn verify_plugin_trusted(
+        &self,
+        plugin_name: &str,
+        plugin: &CanonicalPlugin,
+    ) -> IrResult<()> {
+        if !Self::plugin_requires_trust(plugin) {
+            return Ok(());
+        }
+        let Some(entry) = self.plugins.get(plugin_name) else {
+            return Err(IrError::UntrustedArtifact {
+                package_id: format!("plugin:{plugin_name}"),
+            });
+        };
+        if entry.plugin_fingerprint != Self::plugin_fingerprint(plugin) {
+            return Err(IrError::UntrustedArtifact {
+                package_id: format!("plugin:{plugin_name}"),
+            });
         }
         Ok(())
     }

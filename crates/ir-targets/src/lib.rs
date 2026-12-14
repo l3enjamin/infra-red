@@ -19,4 +19,4 @@ pub use projectors::{
     AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, ReconcileOptions,
     VsCodeAdapter, project_manifest_to_targets, resolve_adapters,
 };
-pub use trust::{TrustedMcpEntry, TrustedMcpState};
+pub use trust::{TrustedMcpEntry, TrustedMcpState, TrustedPluginEntry};
