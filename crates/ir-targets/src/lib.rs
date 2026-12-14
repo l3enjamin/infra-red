@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod drift;
 pub mod migrate;
 pub mod projectors;
+pub mod trust;
 
 pub use doctor::{DoctorReport, audit_repository};
 pub use migrate::{MigrateReport, migrate_repository};
@@ -18,3 +19,4 @@ pub use projectors::{
     AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, ReconcileOptions,
     VsCodeAdapter, project_manifest_to_targets, resolve_adapters,
 };
+pub use trust::{TrustedMcpEntry, TrustedMcpState};

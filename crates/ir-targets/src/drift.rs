@@ -60,6 +60,15 @@ impl TargetHashState {
         self.files.insert(key, digest);
         Ok(())
     }
+
+    /// Returns recorded relative paths that no longer exist on disk.
+    pub fn missing_recorded_files(&self, project_root: &Path) -> Vec<String> {
+        self.files
+            .keys()
+            .filter(|rel| !project_root.join(rel).exists())
+            .cloned()
+            .collect()
+    }
 }
 
 pub fn relative_key(project_root: &Path, target_file: &Path) -> String {

@@ -10,7 +10,7 @@ use ir_core::{
 use ir_manifest::manifest::{McpServerSpec, ProjectManifest, is_valid_manifest_name};
 use ir_store::{LinkStrategy, materialize_tree};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,11 +20,19 @@ pub struct ReconcileOptions {
     pub force: bool,
 }
 
-const ALL_KINDS: &[ArtifactKind] = &[
-    ArtifactKind::McpServer,
-    ArtifactKind::Skill,
-    ArtifactKind::Plugin,
-];
+const SKILL_ONLY_KINDS: &[ArtifactKind] = &[ArtifactKind::Skill];
+
+/// Maps target aliases (e.g. `claude`, `agy`, `copilot`) to their canonical target ID.
+pub fn canonical_target_id(id: &str) -> Option<&'static str> {
+    match id {
+        "claude-code" | "claude" => Some("claude-code"),
+        "codex" => Some("codex"),
+        "antigravity" | "agy" => Some("antigravity"),
+        "vscode" | "copilot" => Some("vscode"),
+        "cursor" => Some("cursor"),
+        _ => None,
+    }
+}
 
 /// Returns the default skill materialization strategy for `target`.
 ///
@@ -55,7 +63,7 @@ macro_rules! simple_target_adapter {
             }
 
             fn supported_artifact_kinds(&self) -> &'static [ArtifactKind] {
-                ALL_KINDS
+                SKILL_ONLY_KINDS
             }
 
             async fn reconcile(
@@ -92,15 +100,23 @@ simple_target_adapter!(AntigravityAdapter, "antigravity", true);
 simple_target_adapter!(VsCodeAdapter, "vscode", false);
 simple_target_adapter!(CursorAdapter, "cursor", true);
 
-/// Resolves enabled target names from `infra-red.toml` into concrete [`TargetAdapter`] instances.
+/// Resolves enabled target names from `infra-red.toml` into deduplicated concrete [`TargetAdapter`]
+/// instances.
 pub fn resolve_adapters(enabled: &[String]) -> Vec<Arc<dyn TargetAdapter>> {
+    let mut seen = BTreeSet::new();
     let mut adapters: Vec<Arc<dyn TargetAdapter>> = Vec::new();
     for id in enabled {
-        match id.as_str() {
-            "claude-code" | "claude" => adapters.push(Arc::new(ClaudeCodeAdapter)),
+        let Some(canonical) = canonical_target_id(id) else {
+            continue;
+        };
+        if !seen.insert(canonical) {
+            continue;
+        }
+        match canonical {
+            "claude-code" => adapters.push(Arc::new(ClaudeCodeAdapter)),
             "codex" => adapters.push(Arc::new(CodexAdapter)),
-            "antigravity" | "agy" => adapters.push(Arc::new(AntigravityAdapter)),
-            "vscode" | "copilot" => adapters.push(Arc::new(VsCodeAdapter)),
+            "antigravity" => adapters.push(Arc::new(AntigravityAdapter)),
+            "vscode" => adapters.push(Arc::new(VsCodeAdapter)),
             "cursor" => adapters.push(Arc::new(CursorAdapter)),
             _ => {}
         }
@@ -108,8 +124,40 @@ pub fn resolve_adapters(enabled: &[String]) -> Vec<Arc<dyn TargetAdapter>> {
     adapters
 }
 
+/// Renders the relative target MCP config path and file contents for a canonical target ID.
+pub(crate) fn render_target_config(
+    canonical_target: &str,
+    mcp_servers: &BTreeMap<String, McpServerSpec>,
+    use_trampoline: bool,
+) -> IrResult<Option<(&'static str, String)>> {
+    let rendered = match canonical_target {
+        "claude-code" => (
+            ".mcp.json",
+            render_json_mcp("mcpServers", mcp_servers, use_trampoline, false),
+        ),
+        "codex" => (
+            ".codex/config.toml",
+            render_codex_toml(mcp_servers, use_trampoline)?,
+        ),
+        "antigravity" => (
+            ".agents/mcp_config.json",
+            render_json_mcp("mcpServers", mcp_servers, use_trampoline, false),
+        ),
+        "vscode" => (
+            ".vscode/mcp.json",
+            render_json_mcp("servers", mcp_servers, use_trampoline, true),
+        ),
+        "cursor" => (
+            ".cursor/mcp.json",
+            render_json_mcp("mcpServers", mcp_servers, use_trampoline, false),
+        ),
+        _ => return Ok(None),
+    };
+    Ok(Some(rendered))
+}
+
 /// Projects a [`ProjectManifest`] (optionally filtered by `profile_name`) into all enabled
-/// targets with drift protection and VS Code trampoline / hardlink guarantees.
+/// targets with drift protection, path-escape prevention, and VS Code trampoline / hardlink guarantees.
 pub fn project_manifest_to_targets(
     project_root: &Path,
     manifest: &ProjectManifest,
@@ -124,18 +172,38 @@ pub fn project_manifest_to_targets(
         .unwrap_or("trampoline")
         == "trampoline";
 
+    let canonical_root = std::fs::canonicalize(project_root)?;
     let mut state = TargetHashState::load(project_root)?;
     let mut report = ReconcileReport::default();
 
-    if !use_trampoline {
-        for (name, spec) in &mcp_servers {
-            if !spec.secrets.is_empty() {
-                let keys: Vec<&str> = spec.secrets.keys().map(String::as_str).collect();
+    for (name, spec) in &mcp_servers {
+        if spec.secrets.is_empty() {
+            continue;
+        }
+        let is_http = spec.transport == "streamable-http" || spec.transport == "http";
+        if is_http {
+            let unreferenced: Vec<&str> = spec
+                .secrets
+                .keys()
+                .map(String::as_str)
+                .filter(|env_key| {
+                    let needle = format!("${{{env_key}}}");
+                    !spec.headers.values().any(|v| v.contains(&needle))
+                        && !spec.url.as_deref().is_some_and(|u| u.contains(&needle))
+                })
+                .collect();
+            if !unreferenced.is_empty() {
                 report.capability_warnings.push(format!(
-                    "MCP server `{name}` declares secrets [{}] with secret_delivery != \"trampoline\"; referencing host environment variables instead of `ir exec-mcp` (never writing plaintext secrets to disk)",
-                    keys.join(", ")
+                    "HTTP MCP server `{name}` declares unreferenced secret(s) [{}]; reference them via `${{VAR}}` in `headers` or export them in the host environment until the Phase 4 Tier-2 proxy lands",
+                    unreferenced.join(", ")
                 ));
             }
+        } else if !use_trampoline {
+            let keys: Vec<&str> = spec.secrets.keys().map(String::as_str).collect();
+            report.capability_warnings.push(format!(
+                "MCP server `{name}` declares secrets [{}] with secret_delivery != \"trampoline\"; referencing host environment variables instead of `ir exec-mcp` (never writing plaintext secrets to disk)",
+                keys.join(", ")
+            ));
         }
     }
 
@@ -151,60 +219,81 @@ pub fn project_manifest_to_targets(
         manifest.targets.enabled.clone()
     };
 
+    let mut seen_targets = BTreeSet::new();
     for target in &enabled {
-        let (path, content) = match target.as_str() {
-            "claude-code" | "claude" => (
-                project_root.join(".mcp.json"),
-                render_json_mcp("mcpServers", &mcp_servers, use_trampoline, false),
-            ),
-            "codex" => (
-                project_root.join(".codex").join("config.toml"),
-                render_codex_toml(&mcp_servers, use_trampoline)?,
-            ),
-            "antigravity" | "agy" => (
-                project_root.join(".agents").join("mcp_config.json"),
-                render_json_mcp("mcpServers", &mcp_servers, use_trampoline, false),
-            ),
-            "vscode" | "copilot" => (
-                project_root.join(".vscode").join("mcp.json"),
-                render_json_mcp("servers", &mcp_servers, use_trampoline, true),
-            ),
-            "cursor" => (
-                project_root.join(".cursor").join("mcp.json"),
-                render_json_mcp("mcpServers", &mcp_servers, use_trampoline, false),
-            ),
-            other => {
-                report.capability_warnings.push(format!(
-                    "target `{other}` is not yet supported in Phase 1A projection (skipped)"
-                ));
-                continue;
-            }
+        let Some(canonical) = canonical_target_id(target) else {
+            report.capability_warnings.push(format!(
+                "target `{target}` is not yet supported in Phase 1A projection (skipped)"
+            ));
+            continue;
         };
-
-        if !options.force && state.has_manual_drift(project_root, &path)? {
-            report.files_skipped_due_to_drift.push(path);
+        if !seen_targets.insert(canonical) {
             continue;
         }
 
-        if !options.dry_run {
-            write_file_atomic(&path, content)?;
-            state.record(project_root, &path)?;
-        }
-        report.files_written.push(path);
+        let Some((rel_path, content)) =
+            render_target_config(canonical, &mcp_servers, use_trampoline)?
+        else {
+            continue;
+        };
+        let path = project_root.join(rel_path);
 
-        // Materialize any local `path:` skills into the target's skill directory.
-        let strategy = default_skill_link_strategy(target, cfg!(windows));
-        for (skill_name, spec) in &skills {
-            if let Some(rel_src) = spec.source.strip_prefix("path:") {
-                let src_dir = project_root.join(rel_src);
-                if src_dir.exists() {
-                    let dst_dir = skill_destination(target, project_root, skill_name)?;
-                    if !options.dry_run {
-                        materialize_tree(&src_dir, &dst_dir, strategy)?;
-                    }
-                    report.files_written.push(dst_dir);
-                }
+        if !options.force && state.has_manual_drift(project_root, &path)? {
+            report.files_skipped_due_to_drift.push(path);
+        } else {
+            if !options.dry_run {
+                write_file_atomic(&path, content)?;
+                state.record(project_root, &path)?;
             }
+            report.files_written.push(path);
+        }
+
+        // Materialize any local `path:` skills into the target's skill directory with
+        // path-escape checks and independent drift protection.
+        let strategy = default_skill_link_strategy(canonical, cfg!(windows));
+        for (skill_name, spec) in &skills {
+            let Some(rel_src) = spec.source.strip_prefix("path:") else {
+                continue;
+            };
+            let rel_path = Path::new(rel_src);
+            if rel_path.is_absolute() {
+                return Err(IrError::Manifest {
+                    path: project_root.join("infra-red.toml"),
+                    message: format!(
+                        "skill `{skill_name}` path source `{rel_src}` must be relative to the project root"
+                    ),
+                });
+            }
+            let src_dir = project_root.join(rel_path);
+            if std::fs::symlink_metadata(&src_dir).is_err() {
+                continue;
+            }
+            let canonical_src =
+                std::fs::canonicalize(&src_dir).map_err(|err| IrError::Manifest {
+                    path: project_root.join("infra-red.toml"),
+                    message: format!(
+                        "failed to resolve skill `{skill_name}` source `{rel_src}`: {err}"
+                    ),
+                })?;
+            if !canonical_src.starts_with(&canonical_root) {
+                return Err(IrError::Manifest {
+                    path: project_root.join("infra-red.toml"),
+                    message: format!(
+                        "skill `{skill_name}` path source `{rel_src}` escapes project root"
+                    ),
+                });
+            }
+
+            let dst_dir = skill_destination(canonical, project_root, skill_name)?;
+            if !options.force && state.has_manual_drift(project_root, &dst_dir)? {
+                report.files_skipped_due_to_drift.push(dst_dir);
+                continue;
+            }
+            if !options.dry_run {
+                materialize_tree(&canonical_src, &dst_dir, strategy)?;
+                state.record(project_root, &dst_dir)?;
+            }
+            report.files_written.push(dst_dir);
         }
     }
 
@@ -221,7 +310,7 @@ fn skill_destination(target_id: &str, project_root: &Path, skill_name: &str) -> 
         return Err(IrError::Manifest {
             path: project_root.join("infra-red.toml"),
             message: format!(
-                "refusing to materialize skill with unsafe name `{clean_name}`: must match ^[a-z0-9][a-z0-9-]*$"
+                "refusing to materialize skill with unsafe name `{clean_name}`: must match ^[a-z0-9]+(-[a-z0-9]+)*$"
             ),
         });
     }
@@ -241,6 +330,52 @@ fn skill_destination(target_id: &str, project_root: &Path, skill_name: &str) -> 
     Ok(path)
 }
 
+fn rewrite_vscode_env_placeholders(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find('}') {
+            let inner = &after_open[..end];
+            if !inner.is_empty()
+                && !inner.starts_with("env:")
+                && inner != "workspaceFolder"
+                && is_env_ident(inner)
+            {
+                out.push_str("${env:");
+                out.push_str(inner);
+                out.push('}');
+            } else {
+                out.push_str("${");
+                out.push_str(inner);
+                out.push('}');
+            }
+            rest = &after_open[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn is_env_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_pure_env_placeholder(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    let inner = trimmed.strip_prefix("${")?.strip_suffix('}')?;
+    is_env_ident(inner).then_some(inner)
+}
+
 fn render_json_mcp(
     top_key: &str,
     servers: &BTreeMap<String, McpServerSpec>,
@@ -257,18 +392,42 @@ fn render_json_mcp(
                 obj.insert("type".to_string(), json!("streamable-http"));
             }
             if let Some(url) = &spec.url {
-                obj.insert("url".to_string(), json!(url));
+                let rendered_url = if is_vscode {
+                    rewrite_vscode_env_placeholders(url)
+                } else {
+                    url.clone()
+                };
+                obj.insert("url".to_string(), json!(rendered_url));
             }
             if !spec.headers.is_empty() {
-                obj.insert("headers".to_string(), json!(spec.headers));
+                let rendered_headers: BTreeMap<String, String> = spec
+                    .headers
+                    .iter()
+                    .map(|(k, v)| {
+                        let val = if is_vscode {
+                            rewrite_vscode_env_placeholders(v)
+                        } else {
+                            v.clone()
+                        };
+                        (k.clone(), val)
+                    })
+                    .collect();
+                obj.insert("headers".to_string(), json!(rendered_headers));
             }
             Value::Object(obj)
         } else if use_trampoline && !spec.secrets.is_empty() {
             // Zero-disk-leak trampoline: invoke `ir exec-mcp <name>` so credentials stay out of repo configs.
-            json!({
-                "command": "ir",
-                "args": ["exec-mcp", name]
-            })
+            if is_vscode {
+                json!({
+                    "command": "ir",
+                    "args": ["--project-dir", "${workspaceFolder}", "exec-mcp", name]
+                })
+            } else {
+                json!({
+                    "command": "ir",
+                    "args": ["exec-mcp", name]
+                })
+            }
         } else {
             let mut obj = Map::new();
             let command = spec.command.clone().unwrap_or_else(|| "npx".to_string());
@@ -320,11 +479,28 @@ fn render_codex_toml(
                     entry["url"] = toml_edit::value(url.as_str());
                 }
                 if !spec.headers.is_empty() {
-                    let mut headers = toml_edit::InlineTable::new();
+                    let mut static_headers = toml_edit::InlineTable::new();
+                    let mut env_headers = toml_edit::InlineTable::new();
                     for (k, v) in &spec.headers {
-                        headers.insert(k, v.as_str().into());
+                        if k.eq_ignore_ascii_case("authorization")
+                            && let Some(rest) = v
+                                .strip_prefix("Bearer ")
+                                .or_else(|| v.strip_prefix("bearer "))
+                            && let Some(env_var) = extract_pure_env_placeholder(rest)
+                        {
+                            entry["bearer_token_env_var"] = toml_edit::value(env_var);
+                        } else if let Some(env_var) = extract_pure_env_placeholder(v) {
+                            env_headers.insert(k, env_var.into());
+                        } else {
+                            static_headers.insert(k, v.as_str().into());
+                        }
                     }
-                    entry["http_headers"] = toml_edit::value(headers);
+                    if !static_headers.is_empty() {
+                        entry["http_headers"] = toml_edit::value(static_headers);
+                    }
+                    if !env_headers.is_empty() {
+                        entry["env_http_headers"] = toml_edit::value(env_headers);
+                    }
                 }
             } else if use_trampoline && !spec.secrets.is_empty() {
                 entry["command"] = toml_edit::value("ir");
@@ -447,7 +623,7 @@ mod tests {
                 .unwrap();
         assert!(report.files_skipped_due_to_drift.is_empty());
 
-        // VS Code uses top-level `servers` key + `ir exec-mcp` trampoline + non-symlink skill dir.
+        // VS Code uses top-level `servers` key + `--project-dir ${workspaceFolder}` trampoline + non-symlink skill dir.
         let vscode_mcp: Value = serde_json::from_str(
             &std::fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap(),
         )
@@ -457,7 +633,7 @@ mod tests {
         assert_eq!(vscode_mcp["servers"]["github"]["command"], "ir");
         assert_eq!(
             vscode_mcp["servers"]["github"]["args"],
-            json!(["exec-mcp", "github"])
+            json!(["--project-dir", "${workspaceFolder}", "exec-mcp", "github"])
         );
 
         let vscode_skill = dir.path().join(".github/skills/rust-audit/SKILL.md");
@@ -477,7 +653,8 @@ mod tests {
             Some("ir")
         );
 
-        // Manual edit drift protection: editing `.mcp.json` prevents clobbering without `--force`.
+        // Manual edit drift protection: editing `.mcp.json` prevents clobbering without `--force`,
+        // while skills still project unless the skill directory itself drifted.
         std::fs::write(
             dir.path().join(".mcp.json"),
             "{\"mcpServers\": {\"hand-edited\": {}}}\n",
@@ -495,20 +672,44 @@ mod tests {
     }
 
     #[test]
-    fn first_sync_protects_existing_hand_written_config_until_force() {
+    fn first_sync_protects_existing_hand_written_config_and_skills_until_force() {
         let dir = tempdir().unwrap();
         let mcp_path = dir.path().join(".mcp.json");
         std::fs::write(&mcp_path, "{\"mcpServers\": {\"hand-written\": {}}}\n").unwrap();
+
+        let local_skill = dir.path().join("local-skills").join("rust-audit");
+        std::fs::create_dir_all(&local_skill).unwrap();
+        std::fs::write(
+            local_skill.join("SKILL.md"),
+            "---\nname: rust-audit\ndescription: Audit crate.\n---\n",
+        )
+        .unwrap();
+
+        let hand_skill = dir.path().join(".github/skills/rust-audit");
+        std::fs::create_dir_all(&hand_skill).unwrap();
+        std::fs::write(hand_skill.join("SKILL.md"), "hand-authored skill\n").unwrap();
 
         let manifest = sample_manifest();
         let first =
             project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
                 .unwrap();
         assert!(first.files_skipped_due_to_drift.contains(&mcp_path));
+        assert!(first.files_skipped_due_to_drift.contains(&hand_skill));
         assert!(
             std::fs::read_to_string(&mcp_path)
                 .unwrap()
                 .contains("hand-written")
+        );
+        assert!(
+            std::fs::read_to_string(hand_skill.join("SKILL.md"))
+                .unwrap()
+                .contains("hand-authored skill")
+        );
+        // Claude skill was not pre-existing, so it still materialized even though `.mcp.json` drifted!
+        assert!(
+            dir.path()
+                .join(".claude/skills/rust-audit/SKILL.md")
+                .exists()
         );
 
         let forced = project_manifest_to_targets(
@@ -527,13 +728,144 @@ mod tests {
                 .unwrap()
                 .contains("exec-mcp")
         );
+        assert!(
+            std::fs::read_to_string(hand_skill.join("SKILL.md"))
+                .unwrap()
+                .contains("Audit crate.")
+        );
     }
 
     #[test]
-    fn rejects_path_traversal_in_skill_destination() {
+    fn rejects_path_traversal_and_absolute_skill_sources() {
         let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
         let err = skill_destination("vscode", dir.path(), "../../outside").unwrap_err();
         assert!(matches!(err, IrError::Manifest { .. }));
+
+        let mut manifest = sample_manifest();
+        manifest.skills.insert(
+            "escape-abs".to_string(),
+            SkillSpec {
+                source: format!("path:{}", outside.path().display()),
+                subdir: None,
+                rev: None,
+            },
+        );
+        assert!(matches!(
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default()),
+            Err(IrError::Manifest { .. })
+        ));
+
+        let mut manifest_rel = sample_manifest();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        manifest_rel.skills.clear();
+        manifest_rel.skills.insert(
+            "escape-rel".to_string(),
+            SkillSpec {
+                source: format!(
+                    "path:../{}",
+                    outside.path().file_name().unwrap().to_str().unwrap()
+                ),
+                subdir: None,
+                rev: None,
+            },
+        );
+        assert!(matches!(
+            project_manifest_to_targets(
+                dir.path(),
+                &manifest_rel,
+                None,
+                ReconcileOptions::default()
+            ),
+            Err(IrError::Manifest { .. })
+        ));
+    }
+
+    #[test]
+    fn projects_http_header_env_templates_per_target() {
+        let dir = tempdir().unwrap();
+        let mut manifest = sample_manifest();
+        manifest.skills.clear();
+        manifest.mcp.clear();
+        manifest.mcp.insert(
+            "remote-api".to_string(),
+            McpServerSpec {
+                source: "migrated:remote-api".to_string(),
+                version: None,
+                transport: "streamable-http".to_string(),
+                command: None,
+                args: Vec::new(),
+                url: Some("https://api.example.com/mcp".to_string()),
+                headers: BTreeMap::from([
+                    (
+                        "Authorization".to_string(),
+                        "Bearer ${REMOTE_API_AUTHORIZATION}".to_string(),
+                    ),
+                    (
+                        "X-Api-Key".to_string(),
+                        "${REMOTE_API_X_API_KEY}".to_string(),
+                    ),
+                    ("X-Region".to_string(), "us-east".to_string()),
+                ]),
+                env: BTreeMap::new(),
+                mcp_spec: None,
+                secrets: BTreeMap::from([
+                    (
+                        "REMOTE_API_AUTHORIZATION".to_string(),
+                        "remote-api/authorization".to_string(),
+                    ),
+                    (
+                        "REMOTE_API_X_API_KEY".to_string(),
+                        "remote-api/x_api_key".to_string(),
+                    ),
+                ]),
+                network_allowlist: Vec::new(),
+                sandbox: None,
+            },
+        );
+
+        let report =
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
+                .unwrap();
+        assert!(report.capability_warnings.is_empty());
+
+        let claude: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join(".mcp.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            claude["mcpServers"]["remote-api"]["headers"]["Authorization"],
+            "Bearer ${REMOTE_API_AUTHORIZATION}"
+        );
+
+        let vscode: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            vscode["servers"]["remote-api"]["headers"]["Authorization"],
+            "Bearer ${env:REMOTE_API_AUTHORIZATION}"
+        );
+        assert_eq!(
+            vscode["servers"]["remote-api"]["headers"]["X-Api-Key"],
+            "${env:REMOTE_API_X_API_KEY}"
+        );
+
+        let codex: toml::Value = toml::from_str(
+            &std::fs::read_to_string(dir.path().join(".codex/config.toml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            codex["mcp_servers"]["remote-api"]["bearer_token_env_var"].as_str(),
+            Some("REMOTE_API_AUTHORIZATION")
+        );
+        assert_eq!(
+            codex["mcp_servers"]["remote-api"]["env_http_headers"]["X-Api-Key"].as_str(),
+            Some("REMOTE_API_X_API_KEY")
+        );
+        assert_eq!(
+            codex["mcp_servers"]["remote-api"]["http_headers"]["X-Region"].as_str(),
+            Some("us-east")
+        );
     }
 
     #[test]
@@ -618,6 +950,21 @@ mod tests {
         assert_eq!(
             codex_toml["mcp_servers"]["github"]["env_vars"][0].as_str(),
             Some("GITHUB_TOKEN")
+        );
+    }
+
+    #[test]
+    fn deduplicates_target_aliases_and_reports_skill_only_adapter_kinds() {
+        let adapters = resolve_adapters(&[
+            "vscode".to_string(),
+            "copilot".to_string(),
+            "claude".to_string(),
+            "claude-code".to_string(),
+        ]);
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(
+            adapters[0].supported_artifact_kinds(),
+            &[ArtifactKind::Skill]
         );
     }
 }

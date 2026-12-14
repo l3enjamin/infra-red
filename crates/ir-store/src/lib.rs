@@ -68,6 +68,8 @@ pub fn materialize_tree(
         }
     }
 
+    ensure_no_symlinks(src)?;
+    remove_existing_path(dst)?;
     materialize_cow_recursive(src, dst, &mut stats)?;
     Ok(stats)
 }
@@ -75,21 +77,52 @@ pub fn materialize_tree(
 /// Recursively marks all files in `path` as read-only so immutable CAS entries can be safely
 /// hardlinked without risk of write-through corruption.
 pub fn mark_tree_readonly(path: &Path) -> IrResult<()> {
-    if path.is_dir() {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(ir_core::IrError::Other(anyhow::anyhow!(
+            "refusing to modify permissions through symlink {}",
+            path.display()
+        )));
+    }
+    if meta.is_dir() {
         for entry in std::fs::read_dir(path)? {
             let entry = entry?;
             mark_tree_readonly(&entry.path())?;
         }
     } else {
-        let mut perms = std::fs::metadata(path)?.permissions();
+        let mut perms = meta.permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(path, perms)?;
     }
     Ok(())
 }
 
+fn ensure_no_symlinks(src: &Path) -> IrResult<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(ir_core::IrError::Other(anyhow::anyhow!(
+            "refusing to traverse symlink {} under LinkStrategy::CowOrHardlink",
+            src.display()
+        )));
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            ensure_no_symlinks(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn materialize_cow_recursive(src: &Path, dst: &Path, stats: &mut MaterializeStats) -> IrResult<()> {
-    if src.is_dir() {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(ir_core::IrError::Other(anyhow::anyhow!(
+            "refusing to traverse symlink {} under LinkStrategy::CowOrHardlink",
+            src.display()
+        )));
+    }
+    if meta.is_dir() {
         std::fs::create_dir_all(dst)?;
         let mut entries: Vec<_> = std::fs::read_dir(src)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.file_name());
@@ -113,7 +146,7 @@ fn materialize_cow_recursive(src: &Path, dst: &Path, stats: &mut MaterializeStat
             }
         }
 
-        let src_is_readonly = std::fs::metadata(src)?.permissions().readonly();
+        let src_is_readonly = meta.permissions().readonly();
         if src_is_readonly && std::fs::hard_link(src, dst).is_ok() {
             stats.files_hardlinked += 1;
         } else {
@@ -122,6 +155,26 @@ fn materialize_cow_recursive(src: &Path, dst: &Path, stats: &mut MaterializeStat
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn clear_readonly_recursive(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    clear_readonly_recursive(&entry.path());
+                }
+            }
+        } else if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
 }
 
 fn remove_existing_path(path: &Path) -> std::io::Result<()> {
@@ -137,6 +190,8 @@ fn remove_existing_path(path: &Path) -> std::io::Result<()> {
                 }
                 std::fs::remove_file(path)
             } else {
+                #[cfg(windows)]
+                clear_readonly_recursive(path);
                 std::fs::remove_dir_all(path)
             }
         }
@@ -154,7 +209,20 @@ pub fn sha256_path(path: &Path) -> IrResult<String> {
 }
 
 fn hash_path_recursive(root: &Path, current: &Path, hasher: &mut Sha256) -> IrResult<()> {
-    if current.is_dir() {
+    let meta = std::fs::symlink_metadata(current)?;
+    if meta.file_type().is_symlink() {
+        let rel = current
+            .strip_prefix(root)
+            .unwrap_or(current)
+            .to_string_lossy()
+            .replace('\\', "/");
+        hasher.update(b"L\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        let target = std::fs::read_link(current)?;
+        hasher.update(target.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    } else if meta.is_dir() {
         let mut entries: Vec<_> = std::fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -292,5 +360,49 @@ mod tests {
             std::fs::read_to_string(dst.join("SKILL.md")).unwrap(),
             "hello relative\n"
         );
+    }
+
+    #[test]
+    fn cow_or_hardlink_removes_stale_files_on_re_materialize() {
+        let root = tempdir().unwrap();
+        let src = root.path().join("skill-v1");
+        let dst = root.path().join("projected");
+
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("SKILL.md"), "v1\n").unwrap();
+        std::fs::write(src.join("obsolete.txt"), "stale\n").unwrap();
+        materialize_tree(&src, &dst, LinkStrategy::CowOrHardlink).unwrap();
+        assert!(dst.join("obsolete.txt").exists());
+
+        std::fs::remove_file(src.join("obsolete.txt")).unwrap();
+        std::fs::write(src.join("SKILL.md"), "v2\n").unwrap();
+        materialize_tree(&src, &dst, LinkStrategy::CowOrHardlink).unwrap();
+        assert!(!dst.join("obsolete.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dst.join("SKILL.md")).unwrap(),
+            "v2\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cow_or_hardlink_rejects_symlinks_and_sha256_avoids_symlink_cycles() {
+        let root = tempdir().unwrap();
+        let src = root.path().join("skill-with-link");
+        let dst = root.path().join("projected");
+        let outside = root.path().join("outside.txt");
+
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(&outside, "host secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("leak.txt")).unwrap();
+        std::os::unix::fs::symlink(&src, src.join("loop")).unwrap();
+
+        assert!(materialize_tree(&src, &dst, LinkStrategy::CowOrHardlink).is_err());
+        assert!(!dst.exists());
+        assert!(mark_tree_readonly(&src).is_err());
+
+        // Hashing must not follow symlink cycles or panic.
+        let digest = sha256_path(&src).unwrap();
+        assert!(digest.starts_with("sha256:"));
     }
 }

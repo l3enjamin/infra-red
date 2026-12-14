@@ -5,10 +5,13 @@ use ir_manifest::lockfile::Lockfile;
 use ir_manifest::manifest::ProjectManifest;
 use ir_secrets::DefaultSecretProvider;
 use ir_targets::{
-    ReconcileOptions, audit_repository, migrate_repository, project_manifest_to_targets,
+    ReconcileOptions, TrustedMcpState, audit_repository, migrate_repository,
+    project_manifest_to_targets,
 };
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -58,14 +61,14 @@ enum Commands {
     },
     /// Add an MCP server, skill, plugin, or runtime to infra-red.toml (Ticket IR-110).
     Add { spec: String },
-    /// Review and approve quarantined repository lifecycle hooks or stdio commands (Ticket IR-110).
+    /// Review and approve quarantined repository MCP commands and secret bindings (Ticket IR-110).
     Trust { package: Option<String> },
-    /// Manage user-scoped secrets without writing plaintext credentials to repository files (Ticket IR-202).
+    /// Manage project-scoped OS-keyring secrets without writing plaintext credentials to disk (Ticket IR-202).
     Secret {
         #[command(subcommand)]
         action: SecretAction,
     },
-    /// Internal trampoline invoked by IDEs to inject stored secrets into stdio MCP servers (Ticket IR-202).
+    /// Internal trampoline invoked by IDEs to inject stored secrets into trusted stdio MCP servers (Ticket IR-202).
     ExecMcp { server: String },
     /// Create or inspect the isolated .infrared/ project environment (Ticket IR-204).
     Venv,
@@ -86,15 +89,11 @@ enum Commands {
 
 #[derive(Debug, Subcommand)]
 enum SecretAction {
-    /// Store a secret value for a logical key (reads from stdin if `--value` is omitted).
-    Set {
-        key: String,
-        #[arg(long)]
-        value: Option<String>,
-    },
-    /// List stored logical secret keys (never prints values).
+    /// Store a secret value for a logical key in the project-scoped OS vault (reads from stdin).
+    Set { key: String },
+    /// List stored logical secret keys for this project (never prints values).
     List,
-    /// Delete a stored logical secret key.
+    /// Delete a stored logical secret key from this project's OS vault.
     Delete { key: String },
 }
 
@@ -120,10 +119,10 @@ async fn main() -> anyhow::Result<()> {
             force,
             profile,
         } => cmd_sync(&project_root, frozen, dry_run, force, profile.as_deref())?,
-        Commands::Secret { action } => cmd_secret(action).await?,
+        Commands::Trust { package } => cmd_trust(&project_root, package.as_deref())?,
+        Commands::Secret { action } => cmd_secret(&project_root, action).await?,
         Commands::ExecMcp { server } => cmd_exec_mcp(&project_root, &server).await?,
         Commands::Add { .. } => todo!("IR-110: Implement `ir add`"),
-        Commands::Trust { .. } => todo!("IR-110: Implement `ir trust`"),
         Commands::Venv => todo!("IR-204: Implement `ir venv`"),
         Commands::Run { .. } => todo!("IR-204: Implement `ir run`"),
         Commands::AcpServe { .. } => todo!("IR-401: Implement `ir acp-serve`"),
@@ -141,10 +140,12 @@ fn cmd_init(project_root: &Path, name_override: Option<&str>) -> anyhow::Result<
         );
     }
 
+    let canonical_root =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
     let project_name = name_override
         .map(ToString::to_string)
         .or_else(|| {
-            project_root
+            canonical_root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .map(ToString::to_string)
@@ -294,30 +295,68 @@ fn cmd_doctor(project_root: &Path, strict: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn cmd_secret(action: SecretAction) -> anyhow::Result<()> {
-    let provider = DefaultSecretProvider::new()?;
-    match action {
-        SecretAction::Set { key, value } => {
-            let secret_value = match value {
-                Some(v) => v,
-                None => {
-                    let mut buf = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut buf)
-                        .context("failed to read secret value from stdin")?;
-                    buf.trim_end_matches(['\r', '\n']).to_string()
-                }
+fn cmd_trust(project_root: &Path, package: Option<&str>) -> anyhow::Result<()> {
+    let manifest = ProjectManifest::load_with_local_override(project_root)?;
+    let mut trust_state = TrustedMcpState::load(project_root)?;
+
+    let Some(raw_pkg) = package else {
+        if manifest.mcp.is_empty() {
+            println!("No MCP servers declared in infra-red.toml.");
+            return Ok(());
+        }
+        for (name, spec) in &manifest.mcp {
+            let status = if trust_state.verify_trusted(name, spec).is_ok() {
+                "TRUSTED"
+            } else {
+                "UNTRUSTED"
             };
-            if secret_value.is_empty() {
+            println!(
+                "  [{status}] mcp:{name} (command={}, secrets={})",
+                spec.command.as_deref().unwrap_or("<http>"),
+                spec.secrets.len()
+            );
+        }
+        return Ok(());
+    };
+
+    let server_name = raw_pkg.strip_prefix("mcp:").unwrap_or(raw_pkg);
+    let spec = manifest
+        .mcp
+        .get(server_name)
+        .ok_or_else(|| anyhow::anyhow!("MCP server `{server_name}` not found in infra-red.toml"))?;
+
+    trust_state.trust_server(server_name, spec);
+    trust_state.save(project_root)?;
+
+    println!(
+        "Trusted `mcp:{server_name}` (command: `{}`, allowed secrets: {:?}).",
+        spec.command.as_deref().unwrap_or("<none>"),
+        spec.secrets.values().collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+async fn cmd_secret(project_root: &Path, action: SecretAction) -> anyhow::Result<()> {
+    let provider = DefaultSecretProvider::for_project(project_root)?;
+    match action {
+        SecretAction::Set { key } => {
+            let mut buf = Zeroizing::new(String::new());
+            std::io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read secret value from stdin")?;
+            while buf.ends_with(['\r', '\n']) {
+                buf.pop();
+            }
+            if buf.is_empty() {
                 anyhow::bail!("secret value must not be empty");
             }
-            provider.set_secret(&key, &secret_value).await?;
-            println!("Stored secret `{key}`.");
+            provider.set_secret(&key, &buf).await?;
+            println!("Stored secret `{key}` in project-scoped OS vault.");
         }
         SecretAction::List => {
             let keys = provider.list_keys()?;
             if keys.is_empty() {
-                println!("No secrets stored.");
+                println!("No secrets stored for this project.");
             } else {
                 for key in keys {
                     println!("{key}");
@@ -336,11 +375,27 @@ async fn cmd_secret(action: SecretAction) -> anyhow::Result<()> {
 }
 
 async fn cmd_exec_mcp(project_root: &Path, server_name: &str) -> anyhow::Result<()> {
+    let provider = DefaultSecretProvider::for_project(project_root)?;
+    let status = exec_mcp_with_provider(project_root, server_name, &provider).await?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    Ok(())
+}
+
+async fn exec_mcp_with_provider(
+    project_root: &Path,
+    server_name: &str,
+    provider: &dyn SecretProvider,
+) -> anyhow::Result<std::process::ExitStatus> {
     let manifest = ProjectManifest::load_with_local_override(project_root)?;
     let spec = manifest
         .mcp
         .get(server_name)
         .ok_or_else(|| anyhow::anyhow!("MCP server `{server_name}` not found in infra-red.toml"))?;
+
+    let trust_state = TrustedMcpState::load(project_root)?;
+    trust_state.verify_trusted(server_name, spec)?;
 
     let command = spec.command.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
@@ -349,29 +404,73 @@ async fn cmd_exec_mcp(project_root: &Path, server_name: &str) -> anyhow::Result<
         )
     })?;
 
-    let provider = DefaultSecretProvider::new()?;
+    if Path::new(command)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("ir"))
+        && spec.args.iter().any(|a| a == "exec-mcp")
+    {
+        anyhow::bail!("refusing recursive `ir exec-mcp` trampoline in `[mcp.{server_name}]`");
+    }
+
+    let mut resolved_secrets: BTreeMap<String, Zeroizing<String>> = BTreeMap::new();
+    for (env_key, logical_ref) in &spec.secrets {
+        let secret = provider.get_secret(logical_ref).await?;
+        resolved_secrets.insert(env_key.clone(), secret);
+    }
+
+    let expanded_args: Vec<Zeroizing<String>> = spec
+        .args
+        .iter()
+        .map(|arg| expand_arg_secrets(arg, &resolved_secrets))
+        .collect();
+
     let mut cmd = tokio::process::Command::new(command);
-    cmd.args(&spec.args);
+    cmd.current_dir(project_root);
+    for arg in &expanded_args {
+        cmd.arg(arg.as_str());
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    for (env_key, logical_ref) in &spec.secrets {
-        let secret = provider.get_secret(logical_ref).await?;
+    for (env_key, secret) in &resolved_secrets {
         cmd.env(env_key, secret.as_str());
     }
 
-    let status = cmd
-        .stdin(std::process::Stdio::inherit())
+    cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .status()
         .await
-        .with_context(|| format!("failed to spawn MCP server `{server_name}` (`{command}`)"))?;
+        .with_context(|| format!("failed to spawn MCP server `{server_name}` (`{command}`)"))
+}
 
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+fn expand_arg_secrets(
+    arg: &str,
+    secrets: &BTreeMap<String, Zeroizing<String>>,
+) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(arg.len()));
+    let mut rest = arg;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        if let Some(end) = after_open.find('}') {
+            let key = &after_open[..end];
+            if let Some(secret) = secrets.get(key) {
+                out.push_str(secret.as_str());
+            } else {
+                out.push_str("${");
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after_open[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+        }
     }
-    Ok(())
+    out.push_str(rest);
+    out
 }
 
 fn ensure_gitignore_entries(project_root: &Path) -> anyhow::Result<()> {
@@ -397,4 +496,135 @@ fn ensure_gitignore_entries(project_root: &Path) -> anyhow::Result<()> {
         write_file_atomic(&gitignore_path, content)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ir_core::IrError;
+    use ir_secrets::{CiEnvSecretProvider, OsKeyringSecretStore, project_scope_id};
+    use tempfile::tempdir;
+
+    #[test]
+    fn expands_only_declared_secret_placeholders_in_args() {
+        let secrets = BTreeMap::from([(
+            "ARG_SECRET_0".to_string(),
+            Zeroizing::new("hf_supersecret123".to_string()),
+        )]);
+        assert_eq!(
+            expand_arg_secrets("--token=${ARG_SECRET_0}", &secrets).as_str(),
+            "--token=hf_supersecret123"
+        );
+        assert_eq!(
+            expand_arg_secrets("--other=${UNDECLARED}", &secrets).as_str(),
+            "--other=${UNDECLARED}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_mcp_requires_trust_isolates_projects_and_blocks_recursion() {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        std::fs::write(
+            dir_a.path().join("infra-red.toml"),
+            r#"
+[project]
+name = "proj-a"
+schema_version = 1
+
+[mcp.demo]
+source = "npm:demo"
+transport = "stdio"
+command = "true"
+args = ["--token=${ARG_SECRET_0}"]
+secrets = { ARG_SECRET_0 = "demo/arg_secret_0" }
+
+[mcp.looped]
+source = "migrated:looped"
+transport = "stdio"
+command = "ir"
+args = ["exec-mcp", "looped"]
+"#,
+        )
+        .unwrap();
+
+        let mock_store = keyring_core::mock::Store::new().unwrap();
+        let scope_a = project_scope_id(dir_a.path()).unwrap();
+        let scope_b = project_scope_id(dir_b.path()).unwrap();
+
+        let keyring_a = OsKeyringSecretStore::with_store(
+            mock_store.clone(),
+            &scope_a,
+            dir_a.path().join(".infrared/state/secret-keys.json"),
+        );
+        keyring_a
+            .set_secret("demo/arg_secret_0", "hf_secret_for_a")
+            .await
+            .unwrap();
+        let provider_a = DefaultSecretProvider::with_keyring(
+            CiEnvSecretProvider::for_project(&scope_a),
+            keyring_a,
+        );
+
+        // 1. Untrusted server must be rejected with UntrustedArtifact.
+        let err = exec_mcp_with_provider(dir_a.path(), "demo", &provider_a)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<IrError>(),
+            Some(IrError::UntrustedArtifact { .. })
+        ));
+
+        // 2. Trusting `demo` allows execution with injected secrets.
+        cmd_trust(dir_a.path(), Some("demo")).unwrap();
+        #[cfg(unix)]
+        {
+            let status = exec_mcp_with_provider(dir_a.path(), "demo", &provider_a)
+                .await
+                .unwrap();
+            assert!(status.success());
+        }
+
+        // 3. Trusting `looped` still rejects recursive `ir exec-mcp`.
+        cmd_trust(dir_a.path(), Some("looped")).unwrap();
+        let loop_err = exec_mcp_with_provider(dir_a.path(), "looped", &provider_a)
+            .await
+            .unwrap_err();
+        assert!(loop_err.to_string().contains("recursive"));
+
+        // 4. Project B with its own manifest & trust cannot read Project A's keyring secret.
+        std::fs::write(
+            dir_b.path().join("infra-red.toml"),
+            r#"
+[project]
+name = "proj-b"
+schema_version = 1
+
+[mcp.demo]
+source = "npm:demo"
+transport = "stdio"
+command = "true"
+secrets = { ARG_SECRET_0 = "demo/arg_secret_0" }
+"#,
+        )
+        .unwrap();
+        cmd_trust(dir_b.path(), Some("demo")).unwrap();
+        let keyring_b = OsKeyringSecretStore::with_store(
+            mock_store,
+            &scope_b,
+            dir_b.path().join(".infrared/state/secret-keys.json"),
+        );
+        let provider_b = DefaultSecretProvider::with_keyring(
+            CiEnvSecretProvider::for_project(&scope_b),
+            keyring_b,
+        );
+        let iso_err = exec_mcp_with_provider(dir_b.path(), "demo", &provider_b)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            iso_err.downcast_ref::<IrError>(),
+            Some(IrError::SecretNotFound { .. })
+        ));
+    }
 }

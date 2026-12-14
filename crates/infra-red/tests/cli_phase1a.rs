@@ -1,5 +1,4 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use tempfile::tempdir;
 
 fn ir_bin() -> &'static str {
@@ -249,13 +248,14 @@ fn cli_drift_protects_existing_and_hand_edited_configs_and_doctor_strict_gates_c
 }
 
 #[test]
-fn end_to_end_migrate_secret_set_sync_and_exec_mcp() {
+fn end_to_end_migrate_trust_sync_and_exec_mcp() {
     let dir = tempdir().unwrap();
-    let secrets_dir = tempdir().unwrap();
-    let secrets_file = secrets_dir.path().join("secrets.json");
 
     #[cfg(unix)]
-    let (cmd_name, cmd_args) = ("sh", r#"["-c", "printf '%s' \"$GITHUB_TOKEN\""]"#);
+    let (cmd_name, cmd_args) = (
+        "sh",
+        r#"["-c", "printf '%s|%s' \"$GITHUB_TOKEN\" \"$1\"", "sh", "--token=hf_argsecret123"]"#,
+    );
     #[cfg(not(unix))]
     let (cmd_name, cmd_args) = ("npx", r#"["-y", "@modelcontextprotocol/server-github"]"#);
 
@@ -327,44 +327,58 @@ fn end_to_end_migrate_secret_set_sync_and_exec_mcp() {
     assert!(!mcp_json.contains("ghp_supersecret12345"));
     assert!(mcp_json.contains("exec-mcp"));
 
-    // 4. `ir secret set` stores secret via stdin outside the repository
-    let mut set_child = Command::new(ir_bin())
-        .env("IR_SECRETS_FILE", &secrets_file)
-        .args(["secret", "set", "github/github_token"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    set_child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(b"ghp_supersecret12345\n")
-        .unwrap();
-    let set_out = set_child.wait_with_output().unwrap();
-    assert!(
-        set_out.status.success(),
-        "secret set stderr: {}",
-        String::from_utf8_lossy(&set_out.stderr)
-    );
-
-    // 5. `ir secret list` lists key names only
-    let list_out = Command::new(ir_bin())
-        .env("IR_SECRETS_FILE", &secrets_file)
-        .args(["secret", "list"])
+    // 4. `ir secret set` must reject `--value` CLI flag (no argv secret leaks)
+    let bad_set = Command::new(ir_bin())
+        .args([
+            "--project-dir",
+            dir.path().to_str().unwrap(),
+            "secret",
+            "set",
+            "github/github_token",
+            "--value",
+            "ghp_supersecret12345",
+        ])
         .output()
         .unwrap();
-    assert!(list_out.status.success());
-    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(list_stdout.contains("github/github_token"));
-    assert!(!list_stdout.contains("ghp_supersecret12345"));
+    assert!(!bad_set.status.success());
 
-    // 6. `ir exec-mcp github` injects the stored secret into the child process
+    // 5. `ir exec-mcp github` refuses to run untrusted server before `ir trust github`
+    let untrusted_exec = Command::new(ir_bin())
+        .env("IR_SECRET_GITHUB_GITHUB_TOKEN", "ghp_supersecret12345")
+        .args([
+            "--project-dir",
+            dir.path().to_str().unwrap(),
+            "exec-mcp",
+            "github",
+        ])
+        .output()
+        .unwrap();
+    assert!(!untrusted_exec.status.success());
+    assert!(String::from_utf8_lossy(&untrusted_exec.stderr).contains("ir trust"));
+
+    // 6. `ir trust github` authorizes the command + declared secret allowlist
+    let trust_out = Command::new(ir_bin())
+        .args([
+            "--project-dir",
+            dir.path().to_str().unwrap(),
+            "trust",
+            "github",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        trust_out.status.success(),
+        "trust stderr: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+
+    // 7. `ir exec-mcp github` injects CI env secret and expands scrubbed CLI arg secret
     #[cfg(unix)]
     {
+        assert!(!manifest.contains("hf_argsecret123"));
         let exec_out = Command::new(ir_bin())
-            .env("IR_SECRETS_FILE", &secrets_file)
+            .env("IR_SECRET_GITHUB_GITHUB_TOKEN", "ghp_supersecret12345")
+            .env("IR_SECRET_GITHUB_ARG_SECRET_3", "hf_argsecret123")
             .args([
                 "--project-dir",
                 dir.path().to_str().unwrap(),
@@ -380,15 +394,7 @@ fn end_to_end_migrate_secret_set_sync_and_exec_mcp() {
         );
         assert_eq!(
             String::from_utf8_lossy(&exec_out.stdout),
-            "ghp_supersecret12345"
+            "ghp_supersecret12345|--token=hf_argsecret123"
         );
     }
-
-    // 7. `ir secret delete` removes the secret
-    let del_out = Command::new(ir_bin())
-        .env("IR_SECRETS_FILE", &secrets_file)
-        .args(["secret", "delete", "github/github_token"])
-        .output()
-        .unwrap();
-    assert!(del_out.status.success());
 }

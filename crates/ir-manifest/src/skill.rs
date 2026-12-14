@@ -125,14 +125,23 @@ pub fn parse_and_validate_skill_dir(
         return Err(IrError::InvalidSkill {
             path: skill_file.clone(),
             reason: format!(
-                "invalid skill name `{name}`: must be 1..=64 chars matching ^[a-z0-9][a-z0-9-]*$"
+                "invalid skill name `{name}`: must be 1..=64 chars matching ^[a-z0-9]+(-[a-z0-9]+)*$"
             ),
         });
     }
 
-    if let Some(dir_name) = skill_dir.file_name().and_then(|s| s.to_str())
-        && dir_name != name
-    {
+    let canonical_dir = std::fs::canonicalize(skill_dir).map_err(|err| IrError::InvalidSkill {
+        path: skill_file.clone(),
+        reason: format!("failed to canonicalize skill directory: {err}"),
+    })?;
+    let dir_name = canonical_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| IrError::InvalidSkill {
+            path: skill_file.clone(),
+            reason: "skill directory must have a valid UTF-8 directory name".to_string(),
+        })?;
+    if dir_name != name {
         return Err(IrError::InvalidSkill {
             path: skill_file.clone(),
             reason: format!("skill name `{name}` must match parent directory name `{dir_name}`"),

@@ -5,8 +5,8 @@
 use ir_core::IrResult;
 use ir_manifest::manifest::{
     McpServerSpec, ProjectManifest, ProjectMeta, TargetsConfig, contains_plaintext_secret,
-    is_secret_env_name, is_valid_manifest_name, looks_like_plaintext_secret,
-    sanitize_manifest_name,
+    is_secret_env_name, is_template_placeholder, is_valid_manifest_name,
+    looks_like_plaintext_secret, sanitize_manifest_name,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -25,7 +25,9 @@ pub struct MigrateReport {
 /// Scans `project_root` for existing agent/IDE MCP configs and merges them into a unified
 /// [`ProjectManifest`], replacing any detected plaintext secrets with logical keyring keys.
 pub fn migrate_repository(project_root: &Path) -> IrResult<MigrateReport> {
-    let project_name = project_root
+    let canonical_root =
+        std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let project_name = canonical_root
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("infra-red-project")
@@ -72,75 +74,119 @@ pub fn migrate_repository(project_root: &Path) -> IrResult<MigrateReport> {
             continue;
         }
         let raw = std::fs::read_to_string(&path)?;
-        if let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(servers) = val.get(top_key).and_then(|v| v.as_object())
+        let val = match serde_json::from_str::<Value>(&raw) {
+            Ok(v) => v,
+            Err(err) => {
+                report.warnings.push(format!(
+                    "Skipped `{}`: failed to parse JSON (if it uses JSONC comments or trailing commas, remove them and re-run `ir migrate`): {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let Some(servers) = val.get(top_key).and_then(|v| v.as_object()) else {
+            continue;
+        };
+
+        report.sources_imported.push(path.clone());
+        if !report
+            .manifest
+            .targets
+            .enabled
+            .iter()
+            .any(|t| t == target_id)
         {
-            report.sources_imported.push(path.clone());
-            if !report
-                .manifest
-                .targets
-                .enabled
-                .iter()
-                .any(|t| t == target_id)
-            {
-                report.manifest.targets.enabled.push(target_id.to_string());
+            report.manifest.targets.enabled.push(target_id.to_string());
+        }
+        for (raw_name, cfg) in servers {
+            let name = normalize_imported_name(raw_name, &path, &mut report.warnings);
+            let spec = json_server_to_spec(
+                &name,
+                cfg,
+                &mut report.extracted_secrets,
+                &mut report.warnings,
+            );
+            if is_exec_mcp_trampoline(spec.command.as_deref(), &spec.args) {
+                report.warnings.push(format!(
+                    "Skipped importing `ir exec-mcp` trampoline entry `{name}` from {} to avoid overwriting real server definitions",
+                    path.display()
+                ));
+                continue;
             }
-            for (raw_name, cfg) in servers {
-                let name = normalize_imported_name(raw_name, &path, &mut report.warnings);
-                if let Some(prev_path) = defined_in.get(&name) {
-                    report.conflicts.push(format!(
-                        "Server `{name}` in {} conflicts with earlier definition in {} (kept earlier definition)",
-                        path.display(),
-                        prev_path.display()
-                    ));
-                    continue;
-                }
-                let spec = json_server_to_spec(
-                    &name,
-                    cfg,
-                    &mut report.extracted_secrets,
-                    &mut report.warnings,
-                );
-                defined_in.insert(name.clone(), path.clone());
-                report.manifest.mcp.insert(name, spec);
+            if let Some(prev_path) = defined_in.get(&name) {
+                report.conflicts.push(format!(
+                    "Server `{name}` in {} conflicts with earlier definition in {} (kept earlier definition)",
+                    path.display(),
+                    prev_path.display()
+                ));
+                continue;
             }
+            defined_in.insert(name.clone(), path.clone());
+            report.manifest.mcp.insert(name, spec);
         }
     }
 
     let codex_path = project_root.join(".codex").join("config.toml");
     if codex_path.exists() {
         let raw = std::fs::read_to_string(&codex_path)?;
-        if let Ok(val) = toml::from_str::<toml::Value>(&raw)
-            && let Some(servers) = val.get("mcp_servers").and_then(|v| v.as_table())
-        {
-            report.sources_imported.push(codex_path.clone());
-            if !report.manifest.targets.enabled.iter().any(|t| t == "codex") {
-                report.manifest.targets.enabled.push("codex".to_string());
-            }
-            for (raw_name, cfg) in servers {
-                let name = normalize_imported_name(raw_name, &codex_path, &mut report.warnings);
-                if let Some(prev_path) = defined_in.get(&name) {
-                    report.conflicts.push(format!(
-                        "Server `{name}` in {} conflicts with earlier definition in {} (kept earlier definition)",
-                        codex_path.display(),
-                        prev_path.display()
-                    ));
-                    continue;
+        match toml::from_str::<toml::Value>(&raw) {
+            Ok(val) => {
+                if let Some(servers) = val.get("mcp_servers").and_then(|v| v.as_table()) {
+                    report.sources_imported.push(codex_path.clone());
+                    if !report.manifest.targets.enabled.iter().any(|t| t == "codex") {
+                        report.manifest.targets.enabled.push("codex".to_string());
+                    }
+                    for (raw_name, cfg) in servers {
+                        let name =
+                            normalize_imported_name(raw_name, &codex_path, &mut report.warnings);
+                        let spec = codex_server_to_spec(
+                            &name,
+                            cfg,
+                            &mut report.extracted_secrets,
+                            &mut report.warnings,
+                        );
+                        if is_exec_mcp_trampoline(spec.command.as_deref(), &spec.args) {
+                            report.warnings.push(format!(
+                                "Skipped importing `ir exec-mcp` trampoline entry `{name}` from {} to avoid overwriting real server definitions",
+                                codex_path.display()
+                            ));
+                            continue;
+                        }
+                        if let Some(prev_path) = defined_in.get(&name) {
+                            report.conflicts.push(format!(
+                                "Server `{name}` in {} conflicts with earlier definition in {} (kept earlier definition)",
+                                codex_path.display(),
+                                prev_path.display()
+                            ));
+                            continue;
+                        }
+                        defined_in.insert(name.clone(), codex_path.clone());
+                        report.manifest.mcp.insert(name, spec);
+                    }
                 }
-                let spec = codex_server_to_spec(
-                    &name,
-                    cfg,
-                    &mut report.extracted_secrets,
-                    &mut report.warnings,
-                );
-                defined_in.insert(name.clone(), codex_path.clone());
-                report.manifest.mcp.insert(name, spec);
+            }
+            Err(err) => {
+                report.warnings.push(format!(
+                    "Skipped `{}`: failed to parse TOML: {err}",
+                    codex_path.display()
+                ));
             }
         }
     }
 
     report.servers_imported = report.manifest.mcp.len();
     Ok(report)
+}
+
+fn is_exec_mcp_trampoline(command: Option<&str>, args: &[String]) -> bool {
+    let Some(cmd) = command else {
+        return false;
+    };
+    let is_ir = Path::new(cmd)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("ir"));
+    is_ir && args.iter().any(|a| a == "exec-mcp")
 }
 
 fn normalize_imported_name(raw: &str, source_path: &Path, warnings: &mut Vec<String>) -> String {
@@ -303,6 +349,22 @@ fn codex_server_to_spec(
         }
     }
 
+    if let Some(env_hdr_tbl) = cfg.get("env_http_headers").and_then(|v| v.as_table()) {
+        for (k, v) in env_hdr_tbl {
+            if let Some(env_var) = v.as_str() {
+                headers
+                    .entry(k.clone())
+                    .or_insert_with(|| format!("${{{env_var}}}"));
+            }
+        }
+    }
+
+    if let Some(bearer_env) = cfg.get("bearer_token_env_var").and_then(|v| v.as_str()) {
+        headers
+            .entry("Authorization".to_string())
+            .or_insert_with(|| format!("Bearer ${{{bearer_env}}}"));
+    }
+
     let args = scrub_args(
         server_name,
         raw_args,
@@ -336,7 +398,9 @@ fn scrub_kv(
     secrets: &mut BTreeMap<String, String>,
     extracted_secrets: &mut Vec<(String, String)>,
 ) {
-    if looks_like_plaintext_secret(val) || is_secret_env_name(k) {
+    if is_template_placeholder(val) {
+        env.insert(k.to_string(), val.to_string());
+    } else if looks_like_plaintext_secret(val) || is_secret_env_name(k) {
         let logical_key = format!("{server_name}/{}", k.to_lowercase());
         secrets.insert(k.to_string(), logical_key.clone());
         extracted_secrets.push((format!("{server_name}.{k}"), logical_key));
@@ -354,13 +418,22 @@ fn scrub_header(
     extracted_secrets: &mut Vec<(String, String)>,
     warnings: &mut Vec<String>,
 ) {
-    if looks_like_plaintext_secret(val) || is_secret_env_name(k) {
+    if is_template_placeholder(val) {
+        headers.insert(k.to_string(), val.to_string());
+    } else if looks_like_plaintext_secret(val) || is_secret_env_name(k) {
         let env_name = format!(
             "{}_{}",
             server_name.to_ascii_uppercase().replace('-', "_"),
             k.to_ascii_uppercase().replace('-', "_")
         );
         let logical_key = format!("{server_name}/{}", k.to_ascii_lowercase().replace('-', "_"));
+        let template_val =
+            if val.trim_start().starts_with("Bearer ") || val.trim_start().starts_with("bearer ") {
+                format!("Bearer ${{{env_name}}}")
+            } else {
+                format!("${{{env_name}}}")
+            };
+        headers.insert(k.to_string(), template_val);
         secrets.insert(env_name.clone(), logical_key.clone());
         extracted_secrets.push((format!("{server_name}.headers.{k}"), logical_key));
         warnings.push(format!(
@@ -523,12 +596,57 @@ env = { DB_PASSWORD = "super-secret-password", LOG_LEVEL = "debug" }
             codex_api.headers.get("X-Region").map(String::as_str),
             Some("us-west")
         );
-        assert!(!codex_api.headers.contains_key("Authorization"));
+        assert_eq!(
+            codex_api.headers.get("Authorization").map(String::as_str),
+            Some("Bearer ${CODEX_API_AUTHORIZATION}")
+        );
         assert!(codex_api.secrets.contains_key("DB_PASSWORD"));
         assert!(codex_api.secrets.contains_key("CODEX_API_AUTHORIZATION"));
         report
             .manifest
             .validate(&dir.path().join("infra-red.toml"))
             .unwrap();
+    }
+
+    #[test]
+    fn skips_trampolines_warns_on_malformed_jsonc_and_keeps_placeholders() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{
+                "mcpServers": {
+                    "github": {
+                        "command": "ir",
+                        "args": ["exec-mcp", "github"]
+                    },
+                    "safe": {
+                        "command": "npx",
+                        "args": ["-y", "safe-mcp"],
+                        "env": {
+                            "GITHUB_TOKEN": "${GITHUB_TOKEN}"
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(dir.path().join(".vscode")).unwrap();
+        std::fs::write(
+            dir.path().join(".vscode/mcp.json"),
+            "{ /* JSONC comment */ \"servers\": {} }",
+        )
+        .unwrap();
+
+        let report = migrate_repository(dir.path()).unwrap();
+        assert!(!report.manifest.mcp.contains_key("github"));
+        assert!(report.manifest.mcp.contains_key("safe"));
+        assert!(report.extracted_secrets.is_empty());
+        assert_eq!(
+            report.manifest.mcp["safe"].env["GITHUB_TOKEN"],
+            "${GITHUB_TOKEN}"
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("trampoline")));
+        assert!(report.warnings.iter().any(|w| w.contains("JSONC")));
     }
 }

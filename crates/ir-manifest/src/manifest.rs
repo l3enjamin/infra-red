@@ -129,20 +129,30 @@ pub struct TargetsConfig {
     pub secret_delivery: Option<String>,
 }
 
-/// Returns `true` if `name` is a safe, canonical manifest identifier matching `^[a-z0-9][a-z0-9-]*$`
+/// Returns `true` if `name` is a safe, canonical manifest identifier matching `^[a-z0-9]+(-[a-z0-9]+)*$`
 /// (1..=64 ASCII characters). Prevents path traversal and TOML key injection.
 pub fn is_valid_manifest_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_MANIFEST_NAME_LEN {
         return false;
     }
-    let first = bytes[0];
-    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
         return false;
     }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    let mut prev_hyphen = false;
+    for &b in bytes {
+        if b == b'-' {
+            if prev_hyphen {
+                return false;
+            }
+            prev_hyphen = true;
+        } else if b.is_ascii_lowercase() || b.is_ascii_digit() {
+            prev_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 /// Sanitizes an arbitrary external server or skill name (e.g. from `.mcp.json`) into a valid
@@ -240,7 +250,20 @@ pub fn contains_plaintext_secret(value: &str) -> bool {
     value.split_whitespace().any(looks_like_plaintext_secret)
 }
 
-fn is_template_placeholder(s: &str) -> bool {
+/// Returns `true` if `s` is an environment variable template placeholder such as `${VAR}`,
+/// `${env:VAR}`, or `$VAR`, or a `Bearer ${VAR}` header template.
+pub fn is_template_placeholder(s: &str) -> bool {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+    {
+        return is_raw_placeholder(rest.trim());
+    }
+    is_raw_placeholder(trimmed)
+}
+
+fn is_raw_placeholder(s: &str) -> bool {
     (s.starts_with("${") && s.ends_with('}'))
         || (s.starts_with('$') && s.len() > 1 && !s.contains(char::is_whitespace))
 }
@@ -255,13 +278,25 @@ fn is_aws_access_key(s: &str) -> bool {
 }
 
 fn has_embedded_url_credentials(s: &str) -> bool {
-    if !s.contains("://") || !s.contains('@') {
+    if !s.contains("://") {
         return false;
     }
     let Ok(parsed) = url::Url::parse(s) else {
         return false;
     };
-    matches!(parsed.password(), Some(pass) if !pass.is_empty() && !is_template_placeholder(pass))
+    let has_pass = matches!(
+        parsed.password(),
+        Some(pass) if !pass.is_empty() && !is_raw_placeholder(pass)
+    );
+    let user = parsed.username();
+    let has_secret_user = !user.is_empty()
+        && !is_raw_placeholder(user)
+        && (looks_like_plaintext_secret(user) || parsed.password().is_none());
+    let has_secret_query = parsed.query_pairs().any(|(k, v)| {
+        looks_like_plaintext_secret(&v)
+            || (is_secret_env_name(&k) && !v.is_empty() && !is_raw_placeholder(&v))
+    });
+    has_pass || has_secret_user || has_secret_query
 }
 
 impl ProjectManifest {
@@ -362,7 +397,7 @@ impl ProjectManifest {
                 return Err(IrError::Manifest {
                     path: path.to_path_buf(),
                     message: format!(
-                        "invalid {kind} name `{name}`: must match ^[a-z0-9][a-z0-9-]*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
+                        "invalid {kind} name `{name}`: must match ^[a-z0-9]+(-[a-z0-9]+)*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
                     ),
                 });
             }
@@ -477,7 +512,7 @@ pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) 
         return Err(IrError::Manifest {
             path: manifest_path.to_path_buf(),
             message: format!(
-                "invalid mcp name `{name}`: must match ^[a-z0-9][a-z0-9-]*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
+                "invalid mcp name `{name}`: must match ^[a-z0-9]+(-[a-z0-9]+)*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
             ),
         });
     }
@@ -529,6 +564,9 @@ pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) 
         }
         entry["env"] = toml_edit::value(inline);
     }
+    if let Some(mcp_spec) = &spec.mcp_spec {
+        entry["mcp_spec"] = toml_edit::value(mcp_spec.as_str());
+    }
     if !spec.secrets.is_empty() {
         let mut inline = toml_edit::InlineTable::new();
         for (k, v) in &spec.secrets {
@@ -536,9 +574,25 @@ pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) 
         }
         entry["secrets"] = toml_edit::value(inline);
     }
+    if !spec.network_allowlist.is_empty() {
+        let mut arr = toml_edit::Array::new();
+        for domain in &spec.network_allowlist {
+            arr.push(domain.as_str());
+        }
+        entry["network_allowlist"] = toml_edit::value(arr);
+    }
+    if let Some(sandbox) = &spec.sandbox {
+        entry["sandbox"] = toml_edit::value(sandbox.as_str());
+    }
 
     doc["mcp"][name] = toml_edit::Item::Table(entry);
-    write_file_atomic(manifest_path, doc.to_string())?;
+    let rendered = doc.to_string();
+    let parsed: ProjectManifest = toml::from_str(&rendered).map_err(|err| IrError::Manifest {
+        path: manifest_path.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    parsed.validate(manifest_path)?;
+    write_file_atomic(manifest_path, rendered)?;
     Ok(())
 }
 
@@ -739,13 +793,26 @@ url = "https://admin:supersecret@db.example.com/mcp"
         assert!(looks_like_plaintext_secret(
             "https://user:s3cr3t@example.com/api"
         ));
+        assert!(looks_like_plaintext_secret(
+            "https://ghp_1234567890abcdef@example.com/api"
+        ));
+        assert!(looks_like_plaintext_secret(
+            "https://api.example.com/mcp?token=sk-1234567890abcdef"
+        ));
         assert!(!looks_like_plaintext_secret("https://example.com/api"));
+        assert!(!looks_like_plaintext_secret(
+            "https://api.example.com/mcp?token=${API_TOKEN}"
+        ));
         assert!(is_secret_env_name("DB_PASSWORD"));
         assert!(is_secret_env_name("Authorization"));
+        assert!(!is_valid_manifest_name("demo-"));
+        assert!(!is_valid_manifest_name("-demo"));
+        assert!(!is_valid_manifest_name("demo--skill"));
+        assert!(is_valid_manifest_name("demo-skill-1"));
     }
 
     #[test]
-    fn upsert_mcp_entry_preserves_comments() {
+    fn upsert_mcp_entry_preserves_comments_and_validates_all_fields() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("infra-red.toml");
         std::fs::write(
@@ -766,10 +833,10 @@ url = "https://admin:supersecret@db.example.com/mcp"
             url: None,
             headers: BTreeMap::new(),
             env: BTreeMap::new(),
-            mcp_spec: None,
+            mcp_spec: Some("2026-07-28".to_string()),
             secrets: BTreeMap::new(),
-            network_allowlist: vec![],
-            sandbox: None,
+            network_allowlist: vec!["api.github.com".to_string()],
+            sandbox: Some("strict".to_string()),
         };
 
         upsert_mcp_entry(&path, "memory", &spec).unwrap();
@@ -779,5 +846,27 @@ url = "https://admin:supersecret@db.example.com/mcp"
 
         let parsed = ProjectManifest::from_file(&path).unwrap();
         assert_eq!(parsed.mcp["memory"].command.as_deref(), Some("npx"));
+        assert_eq!(parsed.mcp["memory"].mcp_spec.as_deref(), Some("2026-07-28"));
+        assert_eq!(
+            parsed.mcp["memory"].network_allowlist,
+            vec!["api.github.com"]
+        );
+        assert_eq!(parsed.mcp["memory"].sandbox.as_deref(), Some("strict"));
+
+        // Plaintext secret in upserted entry must be rejected before writing.
+        let mut bad_spec = spec;
+        bad_spec.secrets.insert(
+            "GITHUB_TOKEN".to_string(),
+            "ghp_1234567890abcdef".to_string(),
+        );
+        assert!(matches!(
+            upsert_mcp_entry(&path, "bad", &bad_spec),
+            Err(IrError::PlaintextSecretDetected { .. })
+        ));
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("[mcp.bad]")
+        );
     }
 }
