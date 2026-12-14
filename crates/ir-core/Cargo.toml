@@ -13,6 +13,7 @@ async-trait.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 url.workspace = true
 zeroize.workspace = true
