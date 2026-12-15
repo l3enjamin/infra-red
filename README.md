@@ -28,6 +28,17 @@ From a single declarative manifest (`infra-red.toml`) and deterministic lockfile
 | **L3** | [`crates/infra-red`](crates/infra-red) | Primary CLI binary (`ir`). |
 | **L3** | [`crates/irx`](crates/irx) | Ephemeral one-shot runner & MCP server binary (`irx`). |
 
+## Implemented CLI Commands (Phase 1A & Phase 1B)
+
+- `ir init`: Initialize a new `infra-red.toml` manifest.
+- `ir migrate`: Import existing `.mcp.json`, `.codex/config.toml`, `.agents/`, `.vscode/`, and `.cursor/` configs into `infra-red.toml`, scrubbing plaintext secrets.
+- `ir add <spec>`: Add skills, plugins, or MCP servers from `path:`, `git:<url>#rev=<40hex>[&subdir=...]`, `registry:<server>[@<version>]`, or explicit MCP flags into `infra-red.toml` and `infra-red.lock` (with `v1` CAS ingestion).
+- `ir remove <name>`: Remove an MCP server, skill, or plugin from `infra-red.toml` and update `infra-red.lock`.
+- `ir trust [package]`: Inspect and approve quarantined MCP commands/secret bindings (`mcp:<name>`) and plugin lifecycle hooks (`plugin:<name>`).
+- `ir sync [--frozen] [--dry-run] [--force] [--profile <name>]`: Reconcile all enabled targets with drift protection, CAS SHA-256 verification under `--frozen`, and plugin hook quarantine enforcement.
+- `ir doctor [--strict]`: Audit MCP token bloat, target drift, plaintext secrets, and transport deprecations.
+- `ir secret {set,list,delete}` & `ir exec-mcp <server>`: Manage project-scoped OS-keyring secrets and inject them at runtime without disk leaks.
+
 ## Developer Onboarding & Documentation
 
 - **[Architecture & Dependency Rules](docs/ARCHITECTURE.md)**: Layering invariants, trait contracts, target projection matrix, and security boundaries.
@@ -39,5 +50,5 @@ From a single declarative manifest (`infra-red.toml`) and deterministic lockfile
 ```bash
 # Requires Rust 1.92+ (Edition 2024)
 cargo check --workspace --all-targets
-cargo test --workspace
+cargo test --workspace --all-targets --locked
 ```

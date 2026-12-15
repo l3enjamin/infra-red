@@ -59,7 +59,7 @@ pubgrub = "0.4"
 # Storage, VCS & Networking
 etcetera = "0.11"
 reflink-copy = "0.1.31"
-gix = "0.90"
+gix = { version = "0.90", features = ["blocking-http-transport-reqwest-rust-tls"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 sha2 = "0.11"
 tempfile = "3"

@@ -1,9 +1,17 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ir_core::{SecretProvider, write_file_atomic};
+use ir_core::{ArtifactKind, ArtifactSource, SecretProvider, write_file_atomic};
 use ir_manifest::lockfile::Lockfile;
-use ir_manifest::manifest::ProjectManifest;
+use ir_manifest::manifest::{
+    McpServerSpec, PluginSpec, ProjectManifest, SkillSpec, remove_manifest_entry,
+    sanitize_manifest_name, upsert_mcp_entry, upsert_plugin_entry, upsert_skill_entry,
+};
+use ir_manifest::plugin::parse_plugin_dir;
+use ir_manifest::skill::{parse_and_validate_skill_dir, parse_and_validate_skill_dir_for_name};
 use ir_secrets::DefaultSecretProvider;
+use ir_store::{
+    CasStore, GitArtifactSource, McpRegistrySource, parse_git_spec, parse_registry_spec,
+};
 use ir_targets::{
     ReconcileOptions, TrustedMcpState, audit_repository, migrate_repository,
     project_manifest_to_targets,
@@ -48,21 +56,60 @@ enum Commands {
         #[arg(long)]
         strict: bool,
     },
-    /// Project infra-red.toml / infra-red.lock into all enabled IDE and agent targets (Ticket IR-107).
+    /// Project infra-red.toml / infra-red.lock into all enabled IDE and agent targets (Tickets IR-107, IR-110).
     Sync {
+        /// Verify infra-red.lock manifest digest and CAS sha256 integrity without regenerating the lockfile.
         #[arg(long)]
         frozen: bool,
+        /// Show what would be written without modifying target files.
         #[arg(long)]
         dry_run: bool,
+        /// Overwrite manually edited or drifted target files.
         #[arg(long)]
         force: bool,
+        /// Apply a named manifest profile overlay.
         #[arg(long)]
         profile: Option<String>,
     },
-    /// Add an MCP server, skill, plugin, or runtime to infra-red.toml (Ticket IR-110).
-    Add { spec: String },
-    /// Review and approve quarantined repository MCP commands and secret bindings (Ticket IR-110).
-    Trust { package: Option<String> },
+    /// Add an MCP server, skill, or plugin from path:, git:, registry:, or flags to infra-red.toml (Ticket IR-110).
+    Add {
+        /// Artifact specifier (e.g. `path:skills/my-skill`, `git:https://...#rev=<40hex>&subdir=...`, `registry:io.github.user/server@1.0.0`, or `<name>`).
+        spec: String,
+        /// Explicit artifact kind (`skill`, `plugin`, or `mcp`).
+        #[arg(long, value_parser = ["skill", "plugin", "mcp"])]
+        kind: Option<String>,
+        /// Override the manifest entry name.
+        #[arg(long)]
+        name: Option<String>,
+        /// MCP transport (`stdio` or `streamable-http`).
+        #[arg(long)]
+        transport: Option<String>,
+        /// MCP stdio command (e.g. `npx`).
+        #[arg(long)]
+        command: Option<String>,
+        /// MCP stdio command arguments (repeatable).
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// MCP HTTP endpoint URL.
+        #[arg(long)]
+        url: Option<String>,
+        /// Reject network fetches (`git:` / `registry:`) and operate offline only.
+        #[arg(long)]
+        offline: bool,
+        /// Override the MCP Registry base URL (for testing or private registries).
+        #[arg(long)]
+        registry_url: Option<String>,
+    },
+    /// Remove an MCP server, skill, or plugin from infra-red.toml and infra-red.lock (Ticket IR-110).
+    Remove {
+        /// Entry name or `<kind>:<name>` (e.g. `github`, `skill:my-skill`, `plugin:sec`).
+        name: String,
+    },
+    /// Review and approve quarantined MCP commands/secrets and plugin lifecycle hooks (Ticket IR-110).
+    Trust {
+        /// Package identifier (`mcp:<name>`, `plugin:<name>`, or `<name>`). Omit to list trust status.
+        package: Option<String>,
+    },
     /// Manage project-scoped OS-keyring secrets without writing plaintext credentials to disk (Ticket IR-202).
     Secret {
         #[command(subcommand)]
@@ -122,7 +169,34 @@ async fn main() -> anyhow::Result<()> {
         Commands::Trust { package } => cmd_trust(&project_root, package.as_deref())?,
         Commands::Secret { action } => cmd_secret(&project_root, action).await?,
         Commands::ExecMcp { server } => cmd_exec_mcp(&project_root, &server).await?,
-        Commands::Add { .. } => todo!("IR-110: Implement `ir add`"),
+        Commands::Add {
+            spec,
+            kind,
+            name,
+            transport,
+            command,
+            args,
+            url,
+            offline,
+            registry_url,
+        } => {
+            cmd_add(
+                &project_root,
+                AddOptions {
+                    spec,
+                    kind,
+                    name,
+                    transport,
+                    command,
+                    args,
+                    url,
+                    offline,
+                    registry_url,
+                },
+            )
+            .await?
+        }
+        Commands::Remove { name } => cmd_remove(&project_root, &name)?,
         Commands::Venv => todo!("IR-204: Implement `ir venv`"),
         Commands::Run { .. } => todo!("IR-204: Implement `ir run`"),
         Commands::AcpServe { .. } => todo!("IR-401: Implement `ir acp-serve`"),
@@ -234,11 +308,41 @@ fn cmd_sync(
         }
         let lock = Lockfile::from_file(&lock_path)?;
         lock.verify_matches_manifest(&base_manifest)?;
+
+        let cas = CasStore::default_store()?;
+        let mut cas_verified = 0usize;
+        for pkg in &lock.packages {
+            if pkg.integrity.starts_with("sha256:") {
+                let cas_path = cas.object_path(&pkg.integrity)?;
+                CasStore::verify_integrity(&cas_path, &pkg.integrity).with_context(|| {
+                    format!(
+                        "CAS integrity verification failed for locked package `{}`",
+                        pkg.id
+                    )
+                })?;
+                cas_verified += 1;
+            }
+        }
         println!(
-            "Verified infra-red.lock manifest digest (--frozen currently verifies manifest digest only; artifact integrity verification lands in Phase 1B)."
+            "Verified infra-red.lock manifest digest and {cas_verified} CAS artifact integrity digest(s)."
         );
     } else if !dry_run {
-        let lock = Lockfile::from_manifest(&base_manifest)?;
+        let mut lock = Lockfile::from_manifest(&base_manifest)?;
+        if lock_path.exists()
+            && let Ok(prev) = Lockfile::from_file(&lock_path)
+        {
+            for pkg in &mut lock.packages {
+                if let Some(old) = prev.find_package(&pkg.id)
+                    && old.source == pkg.source
+                    && old.integrity.starts_with("sha256:")
+                {
+                    pkg.integrity = old.integrity.clone();
+                    if !old.version.is_empty() {
+                        pkg.version = old.version.clone();
+                    }
+                }
+            }
+        }
         lock.write_to_file(&lock_path)?;
     }
 
@@ -295,13 +399,48 @@ fn cmd_doctor(project_root: &Path, strict: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn resolve_plugin_dir_for_trust(
+    project_root: &Path,
+    plugin_name: &str,
+    source: &str,
+) -> anyhow::Result<PathBuf> {
+    if let Some(rel) = source.strip_prefix("path:") {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!("plugin `{plugin_name}` has unsafe path source `{source}`");
+        }
+        return Ok(project_root.join(rel_path));
+    }
+    if source.starts_with("git:") {
+        let lock_path = project_root.join("infra-red.lock");
+        if lock_path.exists() {
+            let lock = Lockfile::from_file(&lock_path)?;
+            let pkg_id = format!("plugin:{plugin_name}");
+            if let Some(pkg) = lock.find_package(&pkg_id)
+                && pkg.integrity.starts_with("sha256:")
+            {
+                let cas = CasStore::default_store()?;
+                return Ok(cas.object_path(&pkg.integrity)?);
+            }
+        }
+        anyhow::bail!(
+            "plugin `{plugin_name}` is from git but not cached in infra-red.lock; run `ir add` or `ir sync` first"
+        );
+    }
+    anyhow::bail!("unsupported plugin source `{source}` for `{plugin_name}`");
+}
+
 fn cmd_trust(project_root: &Path, package: Option<&str>) -> anyhow::Result<()> {
     let manifest = ProjectManifest::load_with_local_override(project_root)?;
     let mut trust_state = TrustedMcpState::load(project_root)?;
 
     let Some(raw_pkg) = package else {
-        if manifest.mcp.is_empty() {
-            println!("No MCP servers declared in infra-red.toml.");
+        if manifest.mcp.is_empty() && manifest.plugins.is_empty() {
+            println!("No MCP servers or plugins declared in infra-red.toml.");
             return Ok(());
         }
         for (name, spec) in &manifest.mcp {
@@ -316,23 +455,411 @@ fn cmd_trust(project_root: &Path, package: Option<&str>) -> anyhow::Result<()> {
                 spec.secrets.len()
             );
         }
+        for (name, spec) in &manifest.plugins {
+            let status = match resolve_plugin_dir_for_trust(project_root, name, &spec.source)
+                .and_then(|dir| Ok(parse_plugin_dir(&dir)?))
+            {
+                Ok(parsed) => {
+                    if trust_state.verify_plugin_trusted(name, &parsed).is_ok() {
+                        "TRUSTED"
+                    } else {
+                        "UNTRUSTED"
+                    }
+                }
+                Err(_) => "UNRESOLVED",
+            };
+            println!("  [{status}] plugin:{name} (source={})", spec.source);
+        }
         return Ok(());
     };
 
-    let server_name = raw_pkg.strip_prefix("mcp:").unwrap_or(raw_pkg);
+    let is_explicit_plugin = raw_pkg.starts_with("plugin:");
+    let is_explicit_mcp = raw_pkg.starts_with("mcp:");
+    let stripped = raw_pkg
+        .strip_prefix("plugin:")
+        .or_else(|| raw_pkg.strip_prefix("mcp:"))
+        .unwrap_or(raw_pkg);
+
+    if is_explicit_plugin
+        || (!is_explicit_mcp
+            && !manifest.mcp.contains_key(stripped)
+            && manifest.plugins.contains_key(stripped))
+    {
+        let spec = manifest
+            .plugins
+            .get(stripped)
+            .ok_or_else(|| anyhow::anyhow!("plugin `{stripped}` not found in infra-red.toml"))?;
+        let plugin_dir = resolve_plugin_dir_for_trust(project_root, stripped, &spec.source)?;
+        let parsed = parse_plugin_dir(&plugin_dir)?;
+        trust_state.trust_plugin(stripped, &parsed);
+        trust_state.save(project_root)?;
+        println!(
+            "Trusted `plugin:{stripped}` ({} hook(s), {} embedded MCP server(s)).",
+            parsed.hooks.len(),
+            parsed.mcp_servers.len()
+        );
+        return Ok(());
+    }
+
     let spec = manifest
         .mcp
-        .get(server_name)
-        .ok_or_else(|| anyhow::anyhow!("MCP server `{server_name}` not found in infra-red.toml"))?;
+        .get(stripped)
+        .ok_or_else(|| anyhow::anyhow!("MCP server `{stripped}` not found in infra-red.toml"))?;
 
-    trust_state.trust_server(server_name, spec);
+    trust_state.trust_server(stripped, spec);
     trust_state.save(project_root)?;
 
     println!(
-        "Trusted `mcp:{server_name}` (command: `{}`, allowed secrets: {:?}).",
+        "Trusted `mcp:{stripped}` (command: `{}`, allowed secrets: {:?}).",
         spec.command.as_deref().unwrap_or("<none>"),
         spec.secrets.values().collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+struct AddOptions {
+    spec: String,
+    kind: Option<String>,
+    name: Option<String>,
+    transport: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    url: Option<String>,
+    offline: bool,
+    registry_url: Option<String>,
+}
+
+fn update_lockfile_with_integrity(
+    project_root: &Path,
+    package_id: Option<(&str, &str, Option<String>)>,
+) -> anyhow::Result<()> {
+    let base_manifest = ProjectManifest::from_file(&project_root.join("infra-red.toml"))?;
+    let lock_path = project_root.join("infra-red.lock");
+    let mut lock = Lockfile::from_manifest(&base_manifest)?;
+    if lock_path.exists()
+        && let Ok(prev) = Lockfile::from_file(&lock_path)
+    {
+        for pkg in &mut lock.packages {
+            if let Some(old) = prev.find_package(&pkg.id)
+                && old.source == pkg.source
+                && old.integrity.starts_with("sha256:")
+            {
+                pkg.integrity = old.integrity.clone();
+                if !old.version.is_empty() {
+                    pkg.version = old.version.clone();
+                }
+            }
+        }
+    }
+    if let Some((pkg_id, digest, version)) = package_id {
+        lock.set_package_integrity(pkg_id, digest, version);
+    }
+    lock.write_to_file(&lock_path)?;
+    Ok(())
+}
+
+async fn cmd_add(project_root: &Path, opts: AddOptions) -> anyhow::Result<()> {
+    let manifest_path = project_root.join("infra-red.toml");
+    if !manifest_path.exists() {
+        anyhow::bail!("infra-red.toml not found; run `ir init` first");
+    }
+
+    let cas = CasStore::default_store()?;
+
+    if opts.spec.starts_with("registry:") {
+        if opts.offline {
+            anyhow::bail!("--offline cannot fetch registry artifact `{}`", opts.spec);
+        }
+        if matches!(opts.kind.as_deref(), Some("skill" | "plugin")) {
+            anyhow::bail!("registry: specifiers only support MCP servers");
+        }
+        let parsed = parse_registry_spec(&opts.spec)?;
+        let source = match &opts.registry_url {
+            Some(url) => McpRegistrySource::new(url.clone()),
+            None => McpRegistrySource::default(),
+        };
+        let resolved = source.fetch_to_cas(&opts.spec, cas.root()).await?;
+
+        let raw_name = opts.name.as_deref().unwrap_or(&parsed.name);
+        let entry_name = sanitize_manifest_name(raw_name.rsplit('/').next().unwrap_or(raw_name));
+        let mcp_spec = McpServerSpec {
+            transport: opts.transport.unwrap_or_else(|| {
+                if opts.url.is_some() {
+                    "streamable-http"
+                } else {
+                    "stdio"
+                }
+                .to_string()
+            }),
+            source: opts.spec.clone(),
+            version: Some(resolved.version.to_string()),
+            command: opts.command.or_else(|| {
+                if opts.url.is_none() {
+                    Some("npx".to_string())
+                } else {
+                    None
+                }
+            }),
+            args: opts.args,
+            url: opts.url,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            mcp_spec: None,
+            secrets: BTreeMap::new(),
+            network_allowlist: Vec::new(),
+            sandbox: None,
+        };
+        upsert_mcp_entry(&manifest_path, &entry_name, &mcp_spec)?;
+        let pkg_id = format!("mcp:{entry_name}");
+        update_lockfile_with_integrity(
+            project_root,
+            Some((
+                &pkg_id,
+                &resolved.integrity_sha256,
+                Some(resolved.version.to_string()),
+            )),
+        )?;
+        println!(
+            "Added MCP server `{entry_name}` from registry (integrity: {}).",
+            resolved.integrity_sha256
+        );
+        return Ok(());
+    }
+
+    if opts.spec.starts_with("git:") {
+        if opts.offline {
+            anyhow::bail!("--offline cannot fetch git artifact `{}`", opts.spec);
+        }
+        if opts.kind.as_deref() == Some("mcp") {
+            anyhow::bail!("git: specifiers are for skill or plugin directory trees");
+        }
+        let parsed = parse_git_spec(&opts.spec)?;
+        let initial_kind = if opts.kind.as_deref() == Some("plugin") {
+            ArtifactKind::Plugin
+        } else {
+            ArtifactKind::Skill
+        };
+        let fetcher = GitArtifactSource::new(initial_kind);
+        let resolved = fetcher.fetch_to_cas(&opts.spec, cas.root()).await?;
+
+        let detected_kind = match opts.kind.as_deref() {
+            Some("plugin") => "plugin",
+            Some("skill") => "skill",
+            _ => {
+                if resolved
+                    .cas_path
+                    .join(".claude-plugin/plugin.json")
+                    .exists()
+                {
+                    "plugin"
+                } else {
+                    "skill"
+                }
+            }
+        };
+
+        let raw_name = opts.name.as_deref().unwrap_or_else(|| {
+            parsed
+                .subdir
+                .as_deref()
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or_else(|| parsed.url.rsplit('/').next().unwrap_or("artifact"))
+                .trim_end_matches(".git")
+        });
+        let entry_name = sanitize_manifest_name(raw_name);
+
+        if detected_kind == "plugin" {
+            let parsed_plugin = parse_plugin_dir(&resolved.cas_path)?;
+            upsert_plugin_entry(
+                &manifest_path,
+                &entry_name,
+                &PluginSpec {
+                    source: opts.spec.clone(),
+                    rev: Some(parsed.rev.clone()),
+                    trust_hooks: false,
+                },
+            )?;
+            let pkg_id = format!("plugin:{entry_name}");
+            update_lockfile_with_integrity(
+                project_root,
+                Some((&pkg_id, &resolved.integrity_sha256, parsed_plugin.version)),
+            )?;
+            println!(
+                "Added plugin `{entry_name}` (sha: {}, integrity: {}).",
+                parsed.rev, resolved.integrity_sha256
+            );
+            if !parsed_plugin.hooks.is_empty() || !parsed_plugin.mcp_servers.is_empty() {
+                println!(
+                    "Note: plugin `{entry_name}` is quarantined until you run `ir trust plugin:{entry_name}`."
+                );
+            }
+        } else {
+            let (_meta, warnings) =
+                parse_and_validate_skill_dir_for_name(&resolved.cas_path, Some(&entry_name))?;
+            upsert_skill_entry(
+                &manifest_path,
+                &entry_name,
+                &SkillSpec {
+                    source: opts.spec.clone(),
+                    rev: Some(parsed.rev.clone()),
+                    subdir: parsed.subdir.clone(),
+                },
+            )?;
+            let pkg_id = format!("skill:{entry_name}");
+            update_lockfile_with_integrity(
+                project_root,
+                Some((&pkg_id, &resolved.integrity_sha256, None)),
+            )?;
+            println!(
+                "Added skill `{entry_name}` (sha: {}, integrity: {}).",
+                parsed.rev, resolved.integrity_sha256
+            );
+            for w in warnings {
+                println!("Warning: {w:?}");
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(rel) = opts.spec.strip_prefix("path:") {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            anyhow::bail!(
+                "path source `{}` must be relative to project root",
+                opts.spec
+            );
+        }
+        let src_dir = project_root.join(rel_path);
+        if !src_dir.is_dir() {
+            anyhow::bail!(
+                "path source `{}` does not exist as a directory",
+                src_dir.display()
+            );
+        }
+
+        let detected_kind = match opts.kind.as_deref() {
+            Some("plugin") => "plugin",
+            Some("skill") => "skill",
+            Some("mcp") => anyhow::bail!("path: specifiers are for skills or plugins"),
+            _ => {
+                if src_dir.join(".claude-plugin/plugin.json").exists() {
+                    "plugin"
+                } else {
+                    "skill"
+                }
+            }
+        };
+
+        let raw_name = opts.name.as_deref().unwrap_or_else(|| {
+            rel_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("artifact")
+        });
+        let entry_name = sanitize_manifest_name(raw_name);
+        let (digest, _cas_path) = cas.ingest_dir(&src_dir)?;
+
+        if detected_kind == "plugin" {
+            let parsed_plugin = parse_plugin_dir(&src_dir)?;
+            upsert_plugin_entry(
+                &manifest_path,
+                &entry_name,
+                &PluginSpec {
+                    source: opts.spec.clone(),
+                    rev: None,
+                    trust_hooks: false,
+                },
+            )?;
+            let pkg_id = format!("plugin:{entry_name}");
+            update_lockfile_with_integrity(
+                project_root,
+                Some((&pkg_id, &digest, parsed_plugin.version)),
+            )?;
+            println!(
+                "Added plugin `{entry_name}` from `{}` (integrity: {digest}).",
+                opts.spec
+            );
+            if !parsed_plugin.hooks.is_empty() || !parsed_plugin.mcp_servers.is_empty() {
+                println!(
+                    "Note: plugin `{entry_name}` is quarantined until you run `ir trust plugin:{entry_name}`."
+                );
+            }
+        } else {
+            let (_meta, warnings) = parse_and_validate_skill_dir(&src_dir)?;
+            upsert_skill_entry(
+                &manifest_path,
+                &entry_name,
+                &SkillSpec {
+                    source: opts.spec.clone(),
+                    rev: None,
+                    subdir: None,
+                },
+            )?;
+            let pkg_id = format!("skill:{entry_name}");
+            update_lockfile_with_integrity(project_root, Some((&pkg_id, &digest, None)))?;
+            println!(
+                "Added skill `{entry_name}` from `{}` (integrity: {digest}).",
+                opts.spec
+            );
+            for w in warnings {
+                println!("Warning: {w:?}");
+            }
+        }
+        return Ok(());
+    }
+
+    if matches!(opts.kind.as_deref(), Some("skill" | "plugin")) {
+        anyhow::bail!("skills and plugins must use a `path:` or `git:` specifier");
+    }
+
+    let entry_name = sanitize_manifest_name(opts.name.as_deref().unwrap_or(&opts.spec));
+    let transport = opts.transport.unwrap_or_else(|| {
+        if opts.url.is_some() {
+            "streamable-http".to_string()
+        } else {
+            "stdio".to_string()
+        }
+    });
+    if transport == "stdio" && opts.command.is_none() {
+        anyhow::bail!(
+            "MCP server `{entry_name}` requires `--command <bin>` (or `--url <https://...> --transport streamable-http`)"
+        );
+    }
+
+    let mcp_spec = McpServerSpec {
+        transport,
+        source: String::new(),
+        version: None,
+        command: opts.command,
+        args: opts.args,
+        url: opts.url,
+        headers: BTreeMap::new(),
+        env: BTreeMap::new(),
+        mcp_spec: None,
+        secrets: BTreeMap::new(),
+        network_allowlist: Vec::new(),
+        sandbox: None,
+    };
+    upsert_mcp_entry(&manifest_path, &entry_name, &mcp_spec)?;
+    update_lockfile_with_integrity(project_root, None)?;
+    println!("Added MCP server `{entry_name}` to infra-red.toml.");
+    Ok(())
+}
+
+fn cmd_remove(project_root: &Path, name: &str) -> anyhow::Result<()> {
+    let manifest_path = project_root.join("infra-red.toml");
+    if !manifest_path.exists() {
+        anyhow::bail!("infra-red.toml not found; run `ir init` first");
+    }
+    if !remove_manifest_entry(&manifest_path, name)? {
+        anyhow::bail!("entry `{name}` not found in infra-red.toml");
+    }
+    update_lockfile_with_integrity(project_root, None)?;
+    println!("Removed `{name}` from infra-red.toml and updated infra-red.lock.");
     Ok(())
 }
 

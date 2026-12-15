@@ -55,7 +55,9 @@ fn end_to_end_init_sync_frozen_and_doctor() {
         "frozen stderr: {}",
         String::from_utf8_lossy(&frozen.stderr)
     );
-    assert!(String::from_utf8_lossy(&frozen.stdout).contains("manifest digest only"));
+    assert!(
+        String::from_utf8_lossy(&frozen.stdout).contains("Verified infra-red.lock manifest digest")
+    );
 
     // 4. `ir doctor --strict` succeeds on a clean workspace and labels token estimate as heuristic
     let doctor = Command::new(ir_bin())

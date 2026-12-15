@@ -1,261 +1,29 @@
 //! `ir-store` manages the versioned global content-addressable store (`v1`),
 //! Copy-on-Write / hardlink materialization (`IR-103`), and remote artifact fetchers (`IR-108`).
 
-use ir_core::IrResult;
-use sha2::{Digest, Sha256};
-use std::path::Path;
+pub mod cas;
+pub mod digest;
+pub mod git;
+pub mod linker;
+pub mod registry;
 
-/// Controls how files from the CAS or local skill trees are projected into target directories.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinkStrategy {
-    /// Creates a symlink pointing to the canonicalized `src` path.
-    Symlink,
-    /// Uses CoW `reflink-copy` where supported, falling back to `hard_link` (only when `src` is
-    /// read-only to prevent write-through corruption of shared CAS files) and finally `copy`.
-    /// Required for targets like VS Code Copilot that cannot traverse symlinks and on Windows
-    /// where symlinks require Developer Mode or elevated privileges.
-    CowOrHardlink,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct MaterializeStats {
-    pub files_reflinked: usize,
-    pub files_hardlinked: usize,
-    pub files_copied: usize,
-    pub symlinks_created: usize,
-}
-
-/// Projects a file or directory tree from `src` to `dst` using `strategy`.
-///
-/// - When `LinkStrategy::Symlink` is selected, `src` is canonicalized first so relative paths
-///   (e.g. `--project-dir .`) never produce broken symlinks.
-/// - When `LinkStrategy::CowOrHardlink` is selected, **zero symlinks** are ever created:
-///   1. On Unix (macOS APFS, Linux Btrfs/XFS), attempts `reflink_copy::reflink` (true CoW).
-///   2. If reflink is unavailable and `src` is read-only (such as an immutable CAS entry),
-///      attempts `std::fs::hard_link`. Hardlinks share an inode, so read-only permissions are
-///      required to prevent edits to a projected file from silently mutating the CAS for other
-///      projects (note: editors that unlink-and-replace on save break the hardlink safely).
-///   3. Otherwise falls back to `std::fs::copy`, ensuring writable source files are never
-///      mutated through a shared inode.
-pub fn materialize_tree(
-    src: &Path,
-    dst: &Path,
-    strategy: LinkStrategy,
-) -> IrResult<MaterializeStats> {
-    let mut stats = MaterializeStats::default();
-
-    if strategy == LinkStrategy::Symlink {
-        let canonical_src = std::fs::canonicalize(src)?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        remove_existing_path(dst)?;
-        #[cfg(unix)]
-        {
-            std::os::unix::fs::symlink(&canonical_src, dst)?;
-            stats.symlinks_created += 1;
-            return Ok(stats);
-        }
-        #[cfg(windows)]
-        {
-            if canonical_src.is_dir() {
-                std::os::windows::fs::symlink_dir(&canonical_src, dst)?;
-            } else {
-                std::os::windows::fs::symlink_file(&canonical_src, dst)?;
-            }
-            stats.symlinks_created += 1;
-            return Ok(stats);
-        }
-    }
-
-    ensure_no_symlinks(src)?;
-    remove_existing_path(dst)?;
-    materialize_cow_recursive(src, dst, &mut stats)?;
-    Ok(stats)
-}
-
-/// Recursively marks all files in `path` as read-only so immutable CAS entries can be safely
-/// hardlinked without risk of write-through corruption.
-pub fn mark_tree_readonly(path: &Path) -> IrResult<()> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(ir_core::IrError::Other(anyhow::anyhow!(
-            "refusing to modify permissions through symlink {}",
-            path.display()
-        )));
-    }
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            let entry = entry?;
-            mark_tree_readonly(&entry.path())?;
-        }
-    } else {
-        let mut perms = meta.permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(path, perms)?;
-    }
-    Ok(())
-}
-
-fn ensure_no_symlinks(src: &Path) -> IrResult<()> {
-    let meta = std::fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        return Err(ir_core::IrError::Other(anyhow::anyhow!(
-            "refusing to traverse symlink {} under LinkStrategy::CowOrHardlink",
-            src.display()
-        )));
-    }
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            ensure_no_symlinks(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
-fn materialize_cow_recursive(src: &Path, dst: &Path, stats: &mut MaterializeStats) -> IrResult<()> {
-    let meta = std::fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        return Err(ir_core::IrError::Other(anyhow::anyhow!(
-            "refusing to traverse symlink {} under LinkStrategy::CowOrHardlink",
-            src.display()
-        )));
-    }
-    if meta.is_dir() {
-        std::fs::create_dir_all(dst)?;
-        let mut entries: Vec<_> = std::fs::read_dir(src)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let child_src = entry.path();
-            let child_dst = dst.join(entry.file_name());
-            materialize_cow_recursive(&child_src, &child_dst, stats)?;
-        }
-    } else {
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        remove_existing_path(dst)?;
-
-        // On Windows NTFS, skip untested ReFS reflink assumptions and go straight to read-only hard_link -> copy.
-        #[cfg(not(windows))]
-        {
-            if reflink_copy::reflink(src, dst).is_ok() {
-                stats.files_reflinked += 1;
-                return Ok(());
-            }
-        }
-
-        let src_is_readonly = meta.permissions().readonly();
-        if src_is_readonly && std::fs::hard_link(src, dst).is_ok() {
-            stats.files_hardlinked += 1;
-        } else {
-            std::fs::copy(src, dst)?;
-            stats.files_copied += 1;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn clear_readonly_recursive(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return;
-        }
-        if meta.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    clear_readonly_recursive(&entry.path());
-                }
-            }
-        } else if meta.permissions().readonly() {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(path, perms);
-        }
-    }
-}
-
-fn remove_existing_path(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || meta.is_file() {
-                // On Windows, read-only files must have readonly cleared before removal.
-                #[cfg(windows)]
-                if meta.is_file() && meta.permissions().readonly() {
-                    let mut perms = meta.permissions();
-                    perms.set_readonly(false);
-                    let _ = std::fs::set_permissions(path, perms);
-                }
-                std::fs::remove_file(path)
-            } else {
-                #[cfg(windows)]
-                clear_readonly_recursive(path);
-                std::fs::remove_dir_all(path)
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-/// Computes a deterministic SHA-256 digest (`sha256:<hex>`) over a file or sorted directory tree.
-pub fn sha256_path(path: &Path) -> IrResult<String> {
-    let mut hasher = Sha256::new();
-    hash_path_recursive(path, path, &mut hasher)?;
-    let digest = hasher.finalize();
-    Ok(format!("sha256:{}", hex_encode(&digest)))
-}
-
-fn hash_path_recursive(root: &Path, current: &Path, hasher: &mut Sha256) -> IrResult<()> {
-    let meta = std::fs::symlink_metadata(current)?;
-    if meta.file_type().is_symlink() {
-        let rel = current
-            .strip_prefix(root)
-            .unwrap_or(current)
-            .to_string_lossy()
-            .replace('\\', "/");
-        hasher.update(b"L\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let target = std::fs::read_link(current)?;
-        hasher.update(target.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
-    } else if meta.is_dir() {
-        let mut entries: Vec<_> = std::fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            hash_path_recursive(root, &entry.path(), hasher)?;
-        }
-    } else {
-        let rel = current
-            .strip_prefix(root)
-            .unwrap_or(current)
-            .to_string_lossy()
-            .replace('\\', "/");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let bytes = std::fs::read(current)?;
-        hasher.update(&bytes);
-        hasher.update(b"\0");
-    }
-    Ok(())
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
+pub use cas::{CAS_DIR_ENV, CasStore};
+pub use digest::sha256_path;
+pub use git::{GitArtifactSource, GitSpec, parse_git_spec};
+pub use linker::{LinkStrategy, MaterializeStats, mark_tree_readonly, materialize_tree};
+pub use registry::{
+    McpRegistrySource, OFFICIAL_MCP_REGISTRY_URL, RegistryServerRecord, RegistrySpec,
+    parse_registry_spec,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ir_core::{ArtifactKind, ArtifactSource};
+    use std::process::Command;
     use tempfile::tempdir;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn cow_or_hardlink_materializes_tree_with_zero_symlinks_and_matching_digest() {
@@ -404,5 +172,304 @@ mod tests {
         // Hashing must not follow symlink cycles or panic.
         let digest = sha256_path(&src).unwrap();
         assert!(digest.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn cas_store_deduplicates_and_verifies_integrity() {
+        let root = tempdir().unwrap();
+        let cas = CasStore::at_root(root.path().join("cas/v1"));
+        let src = root.path().join("skill-src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("SKILL.md"),
+            "---\nname: demo\ndescription: x\n---\n",
+        )
+        .unwrap();
+
+        let (digest1, path1) = cas.ingest_dir(&src).unwrap();
+        let (digest2, path2) = cas.ingest_dir(&src).unwrap();
+        assert_eq!(digest1, digest2);
+        assert_eq!(path1, path2);
+        assert!(
+            std::fs::metadata(path1.join("SKILL.md"))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+        CasStore::verify_integrity(&path1, &digest1).unwrap();
+        assert!(CasStore::verify_integrity(&path1, "sha256:0000").is_err());
+    }
+
+    #[tokio::test]
+    async fn gix_fetcher_enforces_sha_pinning_and_extracts_subdir_to_cas() {
+        let root = tempdir().unwrap();
+        let repo_dir = root.path().join("upstream-repo");
+        let cas_root = root.path().join("cas/v1");
+        std::fs::create_dir_all(repo_dir.join("skills/rust-audit")).unwrap();
+        std::fs::write(
+            repo_dir.join("skills/rust-audit/SKILL.md"),
+            "---\nname: rust-audit\ndescription: Audits Rust.\n---\n",
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("README.md"), "root readme").unwrap();
+
+        assert!(
+            Command::new("git")
+                .args(["init"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.name", "Test"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["config", "user.email", "test@example.com"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-m", "init"])
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let rev_out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        let sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+        assert_eq!(sha.len(), 40);
+
+        let source = GitArtifactSource::new(ArtifactKind::Skill);
+        let repo_url = url::Url::from_directory_path(&repo_dir).unwrap();
+
+        // Reject non-40-char branch ref and parent traversal in subdir.
+        assert!(
+            source
+                .fetch_to_cas(&format!("git:{repo_url}#rev=main"), &cas_root)
+                .await
+                .is_err()
+        );
+        assert!(
+            source
+                .fetch_to_cas(
+                    &format!("git:{repo_url}#rev={sha}&subdir=../../etc"),
+                    &cas_root
+                )
+                .await
+                .is_err()
+        );
+
+        // Fetch pinned SHA + subdir into CAS.
+        let spec = format!("git:{repo_url}#rev={sha}&subdir=skills/rust-audit");
+        let resolved = source.fetch_to_cas(&spec, &cas_root).await.unwrap();
+        assert_eq!(resolved.kind, ArtifactKind::Skill);
+        assert!(resolved.cas_path.join("SKILL.md").exists());
+        assert!(!resolved.cas_path.join("README.md").exists());
+        CasStore::verify_integrity(&resolved.cas_path, &resolved.integrity_sha256).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_registry_source_fetches_server_json_to_cas() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = serde_json::json!({
+                "server": {
+                    "name": "io.github.github/github-mcp-server",
+                    "version": "1.2.3",
+                    "description": "GitHub MCP",
+                    "packages": [{ "registryType": "npm", "identifier": "@modelcontextprotocol/server-github" }]
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let root = tempdir().unwrap();
+        let cas_root = root.path().join("cas/v1");
+        let client = McpRegistrySource::new(format!("http://{addr}"));
+        let resolved = client
+            .fetch_to_cas(
+                "registry:io.github.github/github-mcp-server@1.2.3",
+                &cas_root,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(resolved.id, "io.github.github/github-mcp-server");
+        assert_eq!(resolved.version, semver::Version::new(1, 2, 3));
+        assert!(resolved.cas_path.join("server.json").exists());
+        CasStore::verify_integrity(&resolved.cas_path, &resolved.integrity_sha256).unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn parse_git_spec_does_not_misparse_ssh_user_at_as_rev() {
+        let err = parse_git_spec("git:ssh://git@github.com/org/repo.git").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("must pin a 40-character commit SHA"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn sha256_path_avoids_boundary_collisions_and_tracks_executable_bit() {
+        let root = tempdir().unwrap();
+        let tree_a = root.path().join("tree_a");
+        let tree_b = root.path().join("tree_b");
+        std::fs::create_dir_all(&tree_a).unwrap();
+        std::fs::create_dir_all(&tree_b).unwrap();
+
+        std::fs::write(tree_a.join("a"), b"x").unwrap();
+        std::fs::write(tree_a.join("b"), b"y").unwrap();
+        std::fs::write(tree_b.join("a"), b"x\0b\0y").unwrap();
+
+        assert_ne!(sha256_path(&tree_a).unwrap(), sha256_path(&tree_b).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_dir = root.path().join("script");
+            std::fs::create_dir_all(&script_dir).unwrap();
+            let script = script_dir.join("hook.sh");
+            std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+            let before = sha256_path(&script_dir).unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            let after = sha256_path(&script_dir).unwrap();
+            assert_ne!(before, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn gix_fetcher_checks_out_older_pinned_commit_not_head() {
+        let root = tempdir().unwrap();
+        let repo_dir = root.path().join("two-commit-repo");
+        let cas_root = root.path().join("cas/v1");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("SKILL.md"), "v1").unwrap();
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-m", "v1"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        let rev1_out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        let sha1 = String::from_utf8_lossy(&rev1_out.stdout).trim().to_string();
+
+        std::fs::write(repo_dir.join("SKILL.md"), "v2").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "v2"]] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        let source = GitArtifactSource::new(ArtifactKind::Skill);
+        let repo_url = url::Url::from_directory_path(&repo_dir).unwrap();
+        let resolved = source
+            .fetch_to_cas(&format!("git:{repo_url}#rev={sha1}"), &cas_root)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(resolved.cas_path.join("SKILL.md")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_registry_source_rejects_invalid_semver() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = serde_json::json!({
+                "server": {
+                    "name": "io.github.example/bad-ver",
+                    "version": "not-a-semver"
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let root = tempdir().unwrap();
+        let cas_root = root.path().join("cas/v1");
+        let client = McpRegistrySource::new(format!("http://{addr}"));
+        let err = client
+            .fetch_to_cas("registry:io.github.example/bad-ver", &cas_root)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid semver"), "{err}");
+        server_task.await.unwrap();
     }
 }

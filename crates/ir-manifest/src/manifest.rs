@@ -586,6 +586,121 @@ pub fn upsert_mcp_entry(manifest_path: &Path, name: &str, spec: &McpServerSpec) 
     }
 
     doc["mcp"][name] = toml_edit::Item::Table(entry);
+    validate_and_write_toml(manifest_path, &doc)
+}
+
+/// Inserts or updates `[skills.<name>]` in `infra-red.toml` while preserving existing user comments.
+pub fn upsert_skill_entry(manifest_path: &Path, name: &str, spec: &SkillSpec) -> IrResult<()> {
+    if !is_valid_manifest_name(name) {
+        return Err(IrError::Manifest {
+            path: manifest_path.to_path_buf(),
+            message: format!(
+                "invalid skill name `{name}`: must match ^[a-z0-9]+(-[a-z0-9]+)*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
+            ),
+        });
+    }
+
+    let raw = std::fs::read_to_string(manifest_path)?;
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| IrError::Manifest {
+            path: manifest_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+
+    if !doc.contains_key("skills") {
+        let mut skills_table = toml_edit::Table::new();
+        skills_table.set_implicit(true);
+        doc["skills"] = toml_edit::Item::Table(skills_table);
+    }
+
+    let mut entry = toml_edit::Table::new();
+    entry["source"] = toml_edit::value(spec.source.as_str());
+    if let Some(subdir) = &spec.subdir {
+        entry["subdir"] = toml_edit::value(subdir.as_str());
+    }
+    if let Some(rev) = &spec.rev {
+        entry["rev"] = toml_edit::value(rev.as_str());
+    }
+
+    doc["skills"][name] = toml_edit::Item::Table(entry);
+    validate_and_write_toml(manifest_path, &doc)
+}
+
+/// Inserts or updates `[plugins.<name>]` in `infra-red.toml` while preserving existing user comments.
+pub fn upsert_plugin_entry(manifest_path: &Path, name: &str, spec: &PluginSpec) -> IrResult<()> {
+    if !is_valid_manifest_name(name) {
+        return Err(IrError::Manifest {
+            path: manifest_path.to_path_buf(),
+            message: format!(
+                "invalid plugin name `{name}`: must match ^[a-z0-9]+(-[a-z0-9]+)*$ (1..={MAX_MANIFEST_NAME_LEN} chars)"
+            ),
+        });
+    }
+
+    let raw = std::fs::read_to_string(manifest_path)?;
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| IrError::Manifest {
+            path: manifest_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+
+    if !doc.contains_key("plugins") {
+        let mut plugins_table = toml_edit::Table::new();
+        plugins_table.set_implicit(true);
+        doc["plugins"] = toml_edit::Item::Table(plugins_table);
+    }
+
+    let mut entry = toml_edit::Table::new();
+    entry["source"] = toml_edit::value(spec.source.as_str());
+    if let Some(rev) = &spec.rev {
+        entry["rev"] = toml_edit::value(rev.as_str());
+    }
+    entry["trust_hooks"] = toml_edit::value(spec.trust_hooks);
+
+    doc["plugins"][name] = toml_edit::Item::Table(entry);
+    validate_and_write_toml(manifest_path, &doc)
+}
+
+/// Removes an entry from `[mcp]`, `[skills]`, or `[plugins]` in `infra-red.toml` while preserving
+/// existing comments. Accepts `mcp:<name>`, `skill:<name>`, `plugin:<name>`, or a bare `<name>`.
+/// Returns `Ok(true)` if at least one entry was removed.
+pub fn remove_manifest_entry(manifest_path: &Path, target: &str) -> IrResult<bool> {
+    let raw = std::fs::read_to_string(manifest_path)?;
+    let mut doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|err| IrError::Manifest {
+            path: manifest_path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+
+    let (sections, name): (&[&str], &str) = if let Some(n) = target.strip_prefix("mcp:") {
+        (&["mcp"], n)
+    } else if let Some(n) = target.strip_prefix("skill:") {
+        (&["skills"], n)
+    } else if let Some(n) = target.strip_prefix("plugin:") {
+        (&["plugins"], n)
+    } else {
+        (&["mcp", "skills", "plugins"], target)
+    };
+
+    let mut removed = false;
+    for section in sections {
+        if let Some(table) = doc.get_mut(section).and_then(|item| item.as_table_mut())
+            && table.remove(name).is_some()
+        {
+            removed = true;
+        }
+    }
+
+    if removed {
+        validate_and_write_toml(manifest_path, &doc)?;
+    }
+    Ok(removed)
+}
+
+fn validate_and_write_toml(manifest_path: &Path, doc: &toml_edit::DocumentMut) -> IrResult<()> {
     let rendered = doc.to_string();
     let parsed: ProjectManifest = toml::from_str(&rendered).map_err(|err| IrError::Manifest {
         path: manifest_path.to_path_buf(),

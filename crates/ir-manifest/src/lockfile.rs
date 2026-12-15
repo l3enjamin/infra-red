@@ -110,6 +110,27 @@ impl Lockfile {
             packages,
         })
     }
+
+    /// Updates the locked `integrity` (and optional `version`) for a package ID such as
+    /// `"mcp:github"` or `"skill:rust-audit"`.
+    pub fn set_package_integrity(
+        &mut self,
+        package_id: &str,
+        integrity_sha256: impl Into<String>,
+        version: Option<String>,
+    ) {
+        if let Some(pkg) = self.packages.iter_mut().find(|p| p.id == package_id) {
+            pkg.integrity = integrity_sha256.into();
+            if let Some(v) = version {
+                pkg.version = v;
+            }
+        }
+    }
+
+    /// Finds a locked package by its canonical ID (`mcp:<name>`, `skill:<name>`, `plugin:<name>`).
+    pub fn find_package(&self, package_id: &str) -> Option<&LockedPackage> {
+        self.packages.iter().find(|p| p.id == package_id)
+    }
 }
 
 #[cfg(test)]
