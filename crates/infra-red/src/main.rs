@@ -8,6 +8,10 @@ use ir_manifest::manifest::{
 };
 use ir_manifest::plugin::parse_plugin_dir;
 use ir_manifest::skill::{parse_and_validate_skill_dir, parse_and_validate_skill_dir_for_name};
+use ir_runtime::{
+    RuntimeMode, SUPPORTED_RUNTIMES, discover_runtime_binary, ensure_project_venv,
+    load_env_descriptor, record_session, runtime_for_id,
+};
 use ir_secrets::DefaultSecretProvider;
 use ir_store::{
     CasStore, GitArtifactSource, McpRegistrySource, parse_git_spec, parse_registry_spec,
@@ -197,8 +201,12 @@ async fn main() -> anyhow::Result<()> {
             .await?
         }
         Commands::Remove { name } => cmd_remove(&project_root, &name)?,
-        Commands::Venv => todo!("IR-204: Implement `ir venv`"),
-        Commands::Run { .. } => todo!("IR-204: Implement `ir run`"),
+        Commands::Venv => cmd_venv(&project_root)?,
+        Commands::Run {
+            agent,
+            profile,
+            args,
+        } => cmd_run(&project_root, agent.as_deref(), profile.as_deref(), &args).await?,
         Commands::AcpServe { .. } => todo!("IR-401: Implement `ir acp-serve`"),
     }
 
@@ -998,6 +1006,143 @@ fn expand_arg_secrets(
     }
     out.push_str(rest);
     out
+}
+
+fn cmd_venv(project_root: &Path) -> anyhow::Result<()> {
+    let env_root = ensure_project_venv(project_root)?;
+    ensure_gitignore_entries(project_root)?;
+    let desc = load_env_descriptor(&env_root)?;
+
+    println!("Initialized isolated environment at {}", env_root.display());
+    println!(
+        "  env.toml: schema_version={}, isolation={}",
+        desc.schema_version, desc.isolation
+    );
+    println!(
+        "  config/claude: {}",
+        env_root.join(&desc.config_dirs.claude).display()
+    );
+    println!(
+        "  config/codex:  {}",
+        env_root.join(&desc.config_dirs.codex).display()
+    );
+    println!(
+        "  config/agy:    {}",
+        env_root.join(&desc.config_dirs.agy).display()
+    );
+    println!(
+        "  state/sessions: {}",
+        env_root.join(&desc.sessions_dir).display()
+    );
+    println!(
+        "  bin:           {}",
+        env_root.join(&desc.bin_dir).display()
+    );
+
+    let manifest = if project_root.join("infra-red.toml").exists() {
+        Some(ProjectManifest::load_with_local_override(project_root)?)
+    } else {
+        None
+    };
+
+    println!("  runtimes:");
+    for rt in SUPPORTED_RUNTIMES {
+        let mode = manifest
+            .as_ref()
+            .and_then(|m| m.runtimes.get(*rt))
+            .map(|r| RuntimeMode::parse(&r.mode))
+            .transpose()?
+            .unwrap_or(RuntimeMode::Global);
+        match discover_runtime_binary(rt, mode, &env_root) {
+            Ok(path) => println!("    - {rt} ({}): {}", mode.as_str(), path.display()),
+            Err(_) => println!("    - {rt} ({}): not found", mode.as_str()),
+        }
+    }
+
+    Ok(())
+}
+
+async fn cmd_run(
+    project_root: &Path,
+    agent: Option<&str>,
+    profile: Option<&str>,
+    args: &[String],
+) -> anyhow::Result<()> {
+    let manifest = if project_root.join("infra-red.toml").exists() {
+        Some(ProjectManifest::load_with_local_override(project_root)?)
+    } else {
+        None
+    };
+
+    let runtime_id = agent
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.env.default_runtime.as_deref())
+        })
+        .unwrap_or("claude");
+
+    let mode = manifest
+        .as_ref()
+        .and_then(|m| m.runtimes.get(runtime_id))
+        .map(|r| RuntimeMode::parse(&r.mode))
+        .transpose()?
+        .unwrap_or(RuntimeMode::Global);
+
+    let env_root = ensure_project_venv(project_root)?;
+    let binary = discover_runtime_binary(runtime_id, mode, &env_root)?;
+    let runtime = runtime_for_id(runtime_id)?;
+    let mut env = runtime.build_isolated_env(&env_root, &[])?;
+
+    if let Some(profile_name) = profile {
+        env.insert("IR_PROFILE".to_string(), profile_name.to_string());
+        let m = manifest.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("infra-red.toml is required when specifying `--profile {profile_name}`")
+        })?;
+        let resolved_profile =
+            m.profiles
+                .get(profile_name)
+                .ok_or_else(|| ir_core::IrError::Manifest {
+                    path: project_root.join("infra-red.toml"),
+                    message: format!("unknown profile `{profile_name}`"),
+                })?;
+        env.insert("IR_PROFILE_MCP".to_string(), resolved_profile.mcp.join(","));
+        env.insert(
+            "IR_PROFILE_SKILLS".to_string(),
+            resolved_profile.skills.join(","),
+        );
+        if let Some(sb) = resolved_profile
+            .sandbox
+            .as_deref()
+            .or(m.env.sandbox_profile.as_deref())
+        {
+            env.insert("IR_SANDBOX_PROFILE".to_string(), sb.to_string());
+        }
+    }
+
+    let mut cmd = tokio::process::Command::new(&binary);
+    cmd.current_dir(project_root)
+        .args(args)
+        .envs(&env)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn `{}` ({})", runtime_id, binary.display()))?;
+    let pid = child.id().unwrap_or(0);
+    let _ = record_session(&env_root, runtime_id, profile, pid);
+
+    let status = child
+        .wait()
+        .await
+        .with_context(|| format!("failed waiting on `{runtime_id}`"))?;
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
+    }
+
+    Ok(())
 }
 
 fn ensure_gitignore_entries(project_root: &Path) -> anyhow::Result<()> {

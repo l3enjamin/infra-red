@@ -77,12 +77,12 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ---
 
-## Phase 2: Secrets & Stateful `.infrared/` Environments
+## Phase 2: Secrets & Stateful `.infrared/` Environments (Completed)
 
-- **`IR-201` (`crates/ir-secrets`)**: Implement OS-native `keyring-core` provider + `CiEnvSecretProvider` with `Zeroizing<String>` and `[REDACTED]` debug formatting.
-- **`IR-202` (`crates/infra-red`)**: Implement `ir secret set|list|delete` and `ir exec-mcp <server>` stdio trampoline.
-- **`IR-203` (`crates/ir-runtime`)**: Implement `.infrared/` layout, `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `agy` isolation, `global` vs `venv` runtime modes, and stream-JSON parser.
-- **`IR-204` (`crates/infra-red`)**: Wire `ir venv` and `ir run [agent] --profile <name>`.
+- **`IR-201` (`crates/ir-secrets`)**: Implemented OS-native `keyring-core` provider (`OsKeyringSecretStore`) + `CiEnvSecretProvider` with `Zeroizing<String>` and `[REDACTED]` debug formatting.
+- **`IR-202` (`crates/infra-red`)**: Implemented `ir secret set|list|delete` and `ir exec-mcp <server>` stdio trampoline.
+- **`IR-203` (`crates/ir-runtime`)**: Implemented `.infrared/` layout & `env.toml` descriptor, `CLAUDE_CONFIG_DIR` / `CODEX_HOME` / `AGY_CONFIG_DIR` isolation (`ClaudeRuntime`, `CodexRuntime`, `AgyRuntime`), `global` vs `venv` runtime binary discovery, and normalized stream-JSON parser (`StreamEvent`).
+- **`IR-204` (`crates/infra-red`)**: Wired `ir venv` and `ir run [agent] --profile <name>` with per-project session tracking in `.infrared/state/sessions/`.
 
 ---
 
