@@ -41,7 +41,9 @@ pub fn parse_git_spec(spec: &str) -> anyhow::Result<GitSpec> {
             }
         }
         (base.to_string(), found_rev, found_subdir)
-    } else if let Some((base, rev)) = raw.rsplit_once('@') {
+    } else if let Some((base, rev)) = raw.rsplit_once('@')
+        && is_full_commit_sha(rev)
+    {
         (base.to_string(), Some(rev.to_string()), None)
     } else {
         (raw.to_string(), None, None)
@@ -149,9 +151,24 @@ fn fetch_git_blocking(
     let (mut checkout, _fetch_outcome) = prepare
         .fetch_then_checkout(gix::progress::Discard, &interrupt)
         .with_context(|| format!("failed to fetch git repository `{}`", parsed.url))?;
-    let (_repo, _checkout_outcome) = checkout
+    let (repo, _checkout_outcome) = checkout
         .main_worktree(gix::progress::Discard, &interrupt)
         .with_context(|| format!("failed to checkout pinned commit `{}`", parsed.rev))?;
+
+    let checked_out = repo
+        .head_id()
+        .context("failed to read checked-out HEAD commit")?;
+    if !checked_out
+        .to_hex()
+        .to_string()
+        .eq_ignore_ascii_case(&parsed.rev)
+    {
+        anyhow::bail!(
+            "checked-out commit `{}` does not match pinned revision `{}`",
+            checked_out,
+            parsed.rev
+        );
+    }
 
     let source_dir: PathBuf = match &parsed.subdir {
         Some(sub) => {
@@ -168,7 +185,7 @@ fn fetch_git_blocking(
             if !canonical_sub.starts_with(&canonical_root) {
                 anyhow::bail!("subdir `{sub}` escapes repository root");
             }
-            candidate
+            canonical_sub
         }
         None => {
             // Strip `.git` metadata before ingesting into the CAS.

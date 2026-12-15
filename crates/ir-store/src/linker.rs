@@ -155,8 +155,7 @@ fn materialize_cow_recursive(src: &Path, dst: &Path, stats: &mut MaterializeStat
     Ok(())
 }
 
-#[cfg(windows)]
-fn clear_readonly_recursive(path: &Path) {
+pub(crate) fn clear_readonly_recursive(path: &Path) {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return;
@@ -169,7 +168,15 @@ fn clear_readonly_recursive(path: &Path) {
             }
         } else if meta.permissions().readonly() {
             let mut perms = meta.permissions();
-            perms.set_readonly(false);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(perms.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            {
+                perms.set_readonly(false);
+            }
             let _ = std::fs::set_permissions(path, perms);
         }
     }

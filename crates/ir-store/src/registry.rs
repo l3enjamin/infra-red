@@ -6,9 +6,14 @@ use async_trait::async_trait;
 use ir_core::{ArtifactKind, ArtifactSource, ResolvedArtifact};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 /// Default Official MCP Registry base URL.
 pub const OFFICIAL_MCP_REGISTRY_URL: &str = "https://registry.modelcontextprotocol.io";
+
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SERVER_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// Parsed `registry:<server-name>[@<version>]` specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,9 +70,14 @@ impl Default for McpRegistrySource {
 
 impl McpRegistrySource {
     pub fn new(base_url: impl Into<String>) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            client: reqwest::Client::new(),
+            client,
         }
     }
 
@@ -92,7 +102,7 @@ impl ArtifactSource for McpRegistrySource {
     async fn resolve_metadata(&self, spec: &str) -> anyhow::Result<serde_json::Value> {
         let parsed = parse_registry_spec(spec)?;
         let url = self.endpoint_url(&parsed);
-        let resp = self
+        let mut resp = self
             .client
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/json")
@@ -106,10 +116,33 @@ impl ArtifactSource for McpRegistrySource {
                 parsed.name
             );
         }
-        let body: serde_json::Value = resp
-            .json()
+        if let Some(len) = resp.content_length()
+            && len > MAX_SERVER_JSON_BYTES as u64
+        {
+            anyhow::bail!(
+                "MCP Registry response for `{}` exceeds maximum size ({} > {} bytes)",
+                parsed.name,
+                len,
+                MAX_SERVER_JSON_BYTES
+            );
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .context("invalid JSON in MCP Registry response")?;
+            .context("failed to read MCP Registry response body")?
+        {
+            if buf.len() + chunk.len() > MAX_SERVER_JSON_BYTES {
+                anyhow::bail!(
+                    "MCP Registry response for `{}` exceeds maximum size ({} bytes)",
+                    parsed.name,
+                    MAX_SERVER_JSON_BYTES
+                );
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let body: serde_json::Value =
+            serde_json::from_slice(&buf).context("invalid JSON in MCP Registry response")?;
         // Unwrap `{ "server": { ... } }` envelope if present, otherwise return raw object.
         Ok(body.get("server").cloned().unwrap_or(body))
     }
@@ -118,8 +151,12 @@ impl ArtifactSource for McpRegistrySource {
         let meta = self.resolve_metadata(spec).await?;
         let record: RegistryServerRecord = serde_json::from_value(meta.clone())
             .context("MCP Registry response missing required `name` or `version` fields")?;
-        let version = semver::Version::parse(&record.version)
-            .unwrap_or_else(|_| semver::Version::new(0, 0, 0));
+        let version = semver::Version::parse(&record.version).with_context(|| {
+            format!(
+                "MCP Registry server `{}` returned invalid semver version `{}`",
+                record.name, record.version
+            )
+        })?;
 
         let canonical_json = serde_json::to_string_pretty(&meta)?;
         let cas = CasStore::at_root(cas_root);

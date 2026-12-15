@@ -12,37 +12,59 @@ pub fn sha256_path(path: &Path) -> IrResult<String> {
     Ok(format!("sha256:{}", hex_encode(&digest)))
 }
 
+fn hash_len_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 fn hash_path_recursive(root: &Path, current: &Path, hasher: &mut Sha256) -> IrResult<()> {
     let meta = std::fs::symlink_metadata(current)?;
+    let rel = current
+        .strip_prefix(root)
+        .unwrap_or(current)
+        .to_string_lossy()
+        .replace('\\', "/");
+
     if meta.file_type().is_symlink() {
-        let rel = current
-            .strip_prefix(root)
-            .unwrap_or(current)
-            .to_string_lossy()
-            .replace('\\', "/");
-        hasher.update(b"L\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
+        hasher.update(b"L");
+        hash_len_bytes(hasher, rel.as_bytes());
         let target = std::fs::read_link(current)?;
-        hasher.update(target.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
+        hash_len_bytes(hasher, target.to_string_lossy().as_bytes());
     } else if meta.is_dir() {
+        if current != root {
+            hasher.update(b"D");
+            hash_len_bytes(hasher, rel.as_bytes());
+        }
         let mut entries: Vec<_> = std::fs::read_dir(current)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
             hash_path_recursive(root, &entry.path(), hasher)?;
         }
     } else {
-        let rel = current
-            .strip_prefix(root)
-            .unwrap_or(current)
-            .to_string_lossy()
-            .replace('\\', "/");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        let bytes = std::fs::read(current)?;
-        hasher.update(&bytes);
-        hasher.update(b"\0");
+        hasher.update(b"F");
+        hash_len_bytes(hasher, rel.as_bytes());
+
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        hasher.update([u8::from(executable)]);
+
+        let file = std::fs::File::open(current)?;
+        let len = file.metadata()?.len();
+        hasher.update(len.to_le_bytes());
+        let mut reader = std::io::BufReader::new(file);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = std::io::Read::read(&mut reader, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
     }
     Ok(())
 }

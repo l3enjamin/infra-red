@@ -339,4 +339,137 @@ mod tests {
         CasStore::verify_integrity(&resolved.cas_path, &resolved.integrity_sha256).unwrap();
         server_task.await.unwrap();
     }
+
+    #[test]
+    fn parse_git_spec_does_not_misparse_ssh_user_at_as_rev() {
+        let err = parse_git_spec("git:ssh://git@github.com/org/repo.git").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("must pin a 40-character commit SHA"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn sha256_path_avoids_boundary_collisions_and_tracks_executable_bit() {
+        let root = tempdir().unwrap();
+        let tree_a = root.path().join("tree_a");
+        let tree_b = root.path().join("tree_b");
+        std::fs::create_dir_all(&tree_a).unwrap();
+        std::fs::create_dir_all(&tree_b).unwrap();
+
+        std::fs::write(tree_a.join("a"), b"x").unwrap();
+        std::fs::write(tree_a.join("b"), b"y").unwrap();
+        std::fs::write(tree_b.join("a"), b"x\0b\0y").unwrap();
+
+        assert_ne!(sha256_path(&tree_a).unwrap(), sha256_path(&tree_b).unwrap());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script_dir = root.path().join("script");
+            std::fs::create_dir_all(&script_dir).unwrap();
+            let script = script_dir.join("hook.sh");
+            std::fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+            let before = sha256_path(&script_dir).unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+            let after = sha256_path(&script_dir).unwrap();
+            assert_ne!(before, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn gix_fetcher_checks_out_older_pinned_commit_not_head() {
+        let root = tempdir().unwrap();
+        let repo_dir = root.path().join("two-commit-repo");
+        let cas_root = root.path().join("cas/v1");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("SKILL.md"), "v1").unwrap();
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["add", "."],
+            vec!["commit", "-m", "v1"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        let rev1_out = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap();
+        let sha1 = String::from_utf8_lossy(&rev1_out.stdout).trim().to_string();
+
+        std::fs::write(repo_dir.join("SKILL.md"), "v2").unwrap();
+        for args in [vec!["add", "."], vec!["commit", "-m", "v2"]] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+
+        let source = GitArtifactSource::new(ArtifactKind::Skill);
+        let repo_url = url::Url::from_directory_path(&repo_dir).unwrap();
+        let resolved = source
+            .fetch_to_cas(&format!("git:{repo_url}#rev={sha1}"), &cas_root)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(resolved.cas_path.join("SKILL.md")).unwrap(),
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_registry_source_rejects_invalid_semver() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = serde_json::json!({
+                "server": {
+                    "name": "io.github.example/bad-ver",
+                    "version": "not-a-semver"
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let root = tempdir().unwrap();
+        let cas_root = root.path().join("cas/v1");
+        let client = McpRegistrySource::new(format!("http://{addr}"));
+        let err = client
+            .fetch_to_cas("registry:io.github.example/bad-ver", &cas_root)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid semver"), "{err}");
+        server_task.await.unwrap();
+    }
 }

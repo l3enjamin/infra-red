@@ -1,7 +1,7 @@
 //! Versioned `v1` global content-addressable store (CAS) under platform cache directories (`IR-108`).
 
 use crate::digest::sha256_path;
-use crate::linker::{LinkStrategy, mark_tree_readonly, materialize_tree};
+use crate::linker::{LinkStrategy, clear_readonly_recursive, mark_tree_readonly, materialize_tree};
 use anyhow::Context;
 use etcetera::BaseStrategy;
 use ir_core::{IrError, IrResult, write_file_atomic};
@@ -79,11 +79,17 @@ impl CasStore {
         materialize_tree(src_dir, &stage_tree, LinkStrategy::CowOrHardlink)?;
         mark_tree_readonly(&stage_tree)?;
 
-        if !target.exists()
-            && let Err(err) = std::fs::rename(&stage_tree, &target)
-            && !target.exists()
-        {
-            return Err(IrError::Io(err));
+        if target.exists() {
+            clear_readonly_recursive(&stage_tree);
+            Self::verify_integrity(&target, &digest)?;
+            return Ok((digest, target));
+        }
+
+        if let Err(err) = std::fs::rename(&stage_tree, &target) {
+            clear_readonly_recursive(&stage_tree);
+            if !target.exists() {
+                return Err(IrError::Io(err));
+            }
         }
 
         Ok((digest, target))
