@@ -158,6 +158,8 @@ pub fn audit_repository(project_root: &Path) -> IrResult<DoctorReport> {
         ".agents/mcp_config.json",
         ".vscode/mcp.json",
         ".cursor/mcp.json",
+        ".zed/settings.json",
+        ".jetbrains/acp.json",
     ];
     for rel in scan_paths {
         let full = project_root.join(rel);

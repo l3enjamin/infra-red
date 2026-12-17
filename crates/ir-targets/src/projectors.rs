@@ -25,7 +25,7 @@ pub struct ReconcileOptions {
 
 const SKILL_ONLY_KINDS: &[ArtifactKind] = &[ArtifactKind::Skill];
 
-/// Maps target aliases (e.g. `claude`, `agy`, `copilot`) to their canonical target ID.
+/// Maps target aliases (e.g. `claude`, `agy`, `copilot`, `intellij`) to their canonical target ID.
 pub fn canonical_target_id(id: &str) -> Option<&'static str> {
     match id {
         "claude-code" | "claude" => Some("claude-code"),
@@ -33,6 +33,10 @@ pub fn canonical_target_id(id: &str) -> Option<&'static str> {
         "antigravity" | "agy" => Some("antigravity"),
         "vscode" | "copilot" => Some("vscode"),
         "cursor" => Some("cursor"),
+        "zed" => Some("zed"),
+        "jetbrains" | "intellij" | "idea" | "rustrover" | "pycharm" | "webstorm" | "goland" => {
+            Some("jetbrains")
+        }
         _ => None,
     }
 }
@@ -102,6 +106,80 @@ simple_target_adapter!(AntigravityAdapter, "antigravity", true);
 // VS Code Copilot cannot traverse symlinked agent skills — always use CowOrHardlink.
 simple_target_adapter!(VsCodeAdapter, "vscode", false);
 simple_target_adapter!(CursorAdapter, "cursor", true);
+simple_target_adapter!(ZedAdapter, "zed", true);
+
+/// Target adapter for JetBrains IDEs (`IntelliJ IDEA`, `RustRover`, `PyCharm`, etc.)
+/// enforcing absolute `ir` binary paths inside `.jetbrains/acp.json`.
+#[derive(Debug, Default, Clone)]
+pub struct JetBrainsAdapter {
+    ir_binary_override: Option<PathBuf>,
+}
+
+impl JetBrainsAdapter {
+    /// Constructs a JetBrains adapter pinned to an explicit absolute `ir` executable path.
+    pub fn with_ir_binary(ir_binary: PathBuf) -> IrResult<Self> {
+        if !ir_binary.is_absolute() {
+            return Err(IrError::Other(anyhow::anyhow!(
+                "JetBrains ACP binary path must be absolute, got `{}`",
+                ir_binary.display()
+            )));
+        }
+        Ok(Self {
+            ir_binary_override: Some(ir_binary),
+        })
+    }
+
+    /// Renders `.jetbrains/acp.json` using this adapter's configured or resolved absolute `ir` binary.
+    pub fn render_acp_config(&self, project_root: Option<&Path>) -> IrResult<String> {
+        render_jetbrains_acp(project_root, self.ir_binary_override.as_deref())
+    }
+}
+
+#[async_trait]
+impl TargetAdapter for JetBrainsAdapter {
+    fn target_id(&self) -> &'static str {
+        "jetbrains"
+    }
+
+    fn supports_symlinks(&self) -> bool {
+        cfg!(not(windows))
+    }
+
+    fn supported_artifact_kinds(&self) -> &'static [ArtifactKind] {
+        SKILL_ONLY_KINDS
+    }
+
+    async fn reconcile(
+        &self,
+        project_root: &Path,
+        artifacts: &[ResolvedArtifact],
+        dry_run: bool,
+    ) -> anyhow::Result<ReconcileReport> {
+        let mut report = ReconcileReport::default();
+        let acp_path = project_root.join(".jetbrains").join("acp.json");
+        let rendered = self.render_acp_config(Some(project_root))?;
+        if !dry_run {
+            write_file_atomic(&acp_path, rendered)?;
+        }
+        report.files_written.push(acp_path);
+
+        let strategy = if self.supports_symlinks() {
+            LinkStrategy::Symlink
+        } else {
+            LinkStrategy::CowOrHardlink
+        };
+        for artifact in artifacts {
+            if artifact.kind == ArtifactKind::Skill && artifact.cas_path.exists() {
+                let dst = skill_destination(self.target_id(), project_root, &artifact.id)?;
+                if !dry_run {
+                    materialize_tree(&artifact.cas_path, &dst, strategy)?;
+                }
+                report.files_written.push(dst);
+            }
+        }
+        Ok(report)
+    }
+}
 
 /// Resolves enabled target names from `infra-red.toml` into deduplicated concrete [`TargetAdapter`]
 /// instances.
@@ -121,6 +199,8 @@ pub fn resolve_adapters(enabled: &[String]) -> Vec<Arc<dyn TargetAdapter>> {
             "antigravity" => adapters.push(Arc::new(AntigravityAdapter)),
             "vscode" => adapters.push(Arc::new(VsCodeAdapter)),
             "cursor" => adapters.push(Arc::new(CursorAdapter)),
+            "zed" => adapters.push(Arc::new(ZedAdapter)),
+            "jetbrains" => adapters.push(Arc::new(JetBrainsAdapter::default())),
             _ => {}
         }
     }
@@ -130,6 +210,17 @@ pub fn resolve_adapters(enabled: &[String]) -> Vec<Arc<dyn TargetAdapter>> {
 /// Renders the relative target MCP config path and file contents for a canonical target ID.
 pub fn render_target_config(
     canonical_target: &str,
+    mcp_servers: &BTreeMap<String, McpServerSpec>,
+    use_trampoline: bool,
+) -> IrResult<Option<(&'static str, String)>> {
+    render_target_config_for_project(canonical_target, None, mcp_servers, use_trampoline)
+}
+
+/// Renders the relative target config path and file contents for `canonical_target`,
+/// embedding canonical `project_root` paths where IDE ACP runners require them (e.g. JetBrains).
+pub fn render_target_config_for_project(
+    canonical_target: &str,
+    project_root: Option<&Path>,
     mcp_servers: &BTreeMap<String, McpServerSpec>,
     use_trampoline: bool,
 ) -> IrResult<Option<(&'static str, String)>> {
@@ -153,6 +244,14 @@ pub fn render_target_config(
         "cursor" => (
             ".cursor/mcp.json",
             render_json_mcp("mcpServers", mcp_servers, use_trampoline, false),
+        ),
+        "zed" => (
+            ".zed/settings.json",
+            render_zed_settings(project_root, mcp_servers, use_trampoline)?,
+        ),
+        "jetbrains" => (
+            ".jetbrains/acp.json",
+            render_jetbrains_acp(project_root, None)?,
         ),
         _ => return Ok(None),
     };
@@ -207,7 +306,7 @@ pub fn project_manifest_to_targets(
                 .collect();
             if !unreferenced.is_empty() {
                 report.capability_warnings.push(format!(
-                    "HTTP MCP server `{name}` declares unreferenced secret(s) [{}]; reference them via `${{VAR}}` in `headers` or export them in the host environment until the Phase 4 Tier-2 proxy lands",
+                    "HTTP MCP server `{name}` declares unreferenced secret(s) [{}]; reference them via `${{VAR}}` in `headers` or route traffic through the `ir-secrets` Tier-2 loopback egress proxy",
                     unreferenced.join(", ")
                 ));
             }
@@ -245,8 +344,12 @@ pub fn project_manifest_to_targets(
             continue;
         }
 
-        let Some((rel_path, content)) =
-            render_target_config(canonical, &mcp_servers, use_trampoline)?
+        let Some((rel_path, content)) = render_target_config_for_project(
+            canonical,
+            Some(project_root),
+            &mcp_servers,
+            use_trampoline,
+        )?
         else {
             continue;
         };
@@ -582,6 +685,274 @@ fn render_json_mcp(
     let mut root = Map::new();
     root.insert(top_key.to_string(), Value::Object(map));
     serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_string()) + "\n"
+}
+
+/// Resolves an absolute path to the `ir` executable for IDE ACP configurations (notably JetBrains,
+/// which launches agents without a login shell `PATH`).
+pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf> {
+    if let Some(explicit) = override_path {
+        if !explicit.is_absolute() {
+            return Err(IrError::Other(anyhow::anyhow!(
+                "JetBrains ACP binary path must be absolute, got `{}`",
+                explicit.display()
+            )));
+        }
+        return Ok(canonical_display_path(explicit));
+    }
+
+    if let Ok(env_bin) = std::env::var("IR_BINARY_PATH") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if !p.is_absolute() {
+                return Err(IrError::Other(anyhow::anyhow!(
+                    "IR_BINARY_PATH must be an absolute path, got `{trimmed}`"
+                )));
+            }
+            return Ok(canonical_display_path(&p));
+        }
+    }
+
+    #[cfg(windows)]
+    let ir_bin_name = "ir.exe";
+    #[cfg(not(windows))]
+    let ir_bin_name = "ir";
+
+    if let Ok(exe) = std::env::current_exe() {
+        let is_ir = exe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                #[cfg(windows)]
+                {
+                    stem.eq_ignore_ascii_case("ir")
+                }
+                #[cfg(not(windows))]
+                {
+                    stem == "ir"
+                }
+            });
+        if is_ir && exe.is_absolute() {
+            return Ok(canonical_display_path(&exe));
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var).filter(|d| !d.as_os_str().is_empty()) {
+            if let Some(found) = find_executable_in_dir(&dir, "ir")
+                && found.is_absolute()
+            {
+                return Ok(canonical_display_path(&found));
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let sibling = parent.join(ir_bin_name);
+        if is_executable_file(&sibling) && sibling.is_absolute() {
+            return Ok(canonical_display_path(&sibling));
+        }
+        if parent.file_name().and_then(|s| s.to_str()) == Some("deps")
+            && let Some(grandparent) = parent.parent()
+        {
+            let target_bin = grandparent.join(ir_bin_name);
+            if target_bin.is_absolute() {
+                return Ok(canonical_display_path(&target_bin));
+            }
+        }
+        if sibling.is_absolute() {
+            return Ok(canonical_display_path(&sibling));
+        }
+    }
+
+    Err(IrError::Other(anyhow::anyhow!(
+        "failed to resolve an absolute path for the `ir` executable (set `IR_BINARY_PATH` or place `ir` on PATH)"
+    )))
+}
+
+/// Returns the user-level JetBrains ACP config path (`$HOME/.jetbrains/acp.json` or `%USERPROFILE%\.jetbrains\acp.json`).
+pub fn jetbrains_user_acp_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME");
+
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".jetbrains").join("acp.json"))
+}
+
+fn canonical_display_path(path: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(resolved)
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(stripped) = s.strip_prefix(r"\\?\")
+        && !stripped.starts_with(r"UNC\")
+    {
+        return PathBuf::from(stripped);
+    }
+    path
+}
+
+fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let candidates: Vec<PathBuf> = {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+        raw.split(';')
+            .filter(|e| !e.trim().is_empty())
+            .filter_map(|ext| {
+                let norm = ext.trim().trim_start_matches('.');
+                (!norm.is_empty()).then(|| dir.join(format!("{bin_name}.{norm}")))
+            })
+            .collect()
+    };
+    #[cfg(not(windows))]
+    let candidates: Vec<PathBuf> = vec![dir.join(bin_name)];
+
+    candidates.into_iter().find(|p| is_executable_file(p))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn render_zed_settings(
+    project_root: Option<&Path>,
+    servers: &BTreeMap<String, McpServerSpec>,
+    use_trampoline: bool,
+) -> IrResult<String> {
+    let ir_cmd = resolve_ir_binary_path(None)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "ir".to_string());
+
+    let mut acp_args = vec!["acp-serve".to_string()];
+    if let Some(root) = project_root {
+        acp_args.push("--project".to_string());
+        acp_args.push(canonical_display_path(root).to_string_lossy().into_owned());
+    }
+
+    let mut context_servers = Map::new();
+    for (name, spec) in servers {
+        let entry = if spec.transport == "streamable-http"
+            || spec.transport == "http"
+            || spec.transport == "sse"
+        {
+            let mut obj = Map::new();
+            if let Some(url) = &spec.url {
+                obj.insert("url".to_string(), json!(url));
+            }
+            if !spec.headers.is_empty() {
+                obj.insert("headers".to_string(), json!(spec.headers));
+            }
+            Value::Object(obj)
+        } else if use_trampoline && !spec.secrets.is_empty() {
+            let mut tramp_args = Vec::new();
+            if let Some(root) = project_root {
+                tramp_args.push("--project-dir".to_string());
+                tramp_args.push(canonical_display_path(root).to_string_lossy().into_owned());
+            }
+            tramp_args.push("exec-mcp".to_string());
+            tramp_args.push(name.clone());
+            json!({
+                "command": ir_cmd,
+                "args": tramp_args,
+                "env": {}
+            })
+        } else {
+            let mut obj = Map::new();
+            let command = spec.command.clone().unwrap_or_else(|| "npx".to_string());
+            obj.insert("command".to_string(), json!(command));
+            if !spec.args.is_empty() {
+                obj.insert("args".to_string(), json!(spec.args));
+            }
+            let mut env = spec.env.clone();
+            if !use_trampoline {
+                for env_key in spec.secrets.keys() {
+                    env.entry(env_key.clone())
+                        .or_insert_with(|| format!("${{{env_key}}}"));
+                }
+            }
+            if !env.is_empty() {
+                obj.insert("env".to_string(), json!(env));
+            }
+            Value::Object(obj)
+        };
+        context_servers.insert(name.clone(), entry);
+    }
+
+    let root = json!({
+        "agent_servers": {
+            "infra-red": {
+                "command": ir_cmd,
+                "args": acp_args,
+                "env": {}
+            }
+        },
+        "context_servers": Value::Object(context_servers),
+    });
+
+    serde_json::to_string_pretty(&root)
+        .map(|s| s + "\n")
+        .map_err(|e| IrError::Other(e.into()))
+}
+
+fn render_jetbrains_acp(
+    project_root: Option<&Path>,
+    ir_binary_override: Option<&Path>,
+) -> IrResult<String> {
+    let ir_bin = resolve_ir_binary_path(ir_binary_override)?;
+    if !ir_bin.is_absolute() {
+        return Err(IrError::Other(anyhow::anyhow!(
+            "JetBrains ACP binary path must be absolute, got `{}`",
+            ir_bin.display()
+        )));
+    }
+
+    let mut args = vec!["acp-serve".to_string()];
+    if let Some(root) = project_root {
+        args.push("--project".to_string());
+        args.push(canonical_display_path(root).to_string_lossy().into_owned());
+    }
+
+    let root = json!({
+        "agent_servers": {
+            "infra-red": {
+                "command": ir_bin.to_string_lossy().into_owned(),
+                "args": args,
+                "env": {}
+            }
+        }
+    });
+
+    serde_json::to_string_pretty(&root)
+        .map(|s| s + "\n")
+        .map_err(|e| IrError::Other(e.into()))
 }
 
 fn render_codex_toml(
@@ -1146,6 +1517,183 @@ mod tests {
             dir.path()
                 .join(".claude/plugins/sec-plugin/.claude-plugin/plugin.json")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn resolves_zed_and_jetbrains_aliases_and_preserves_five_defaults() {
+        let dir = tempdir().unwrap();
+        let default_manifest = ProjectManifest::default();
+        let default_report = project_manifest_to_targets(
+            dir.path(),
+            &default_manifest,
+            None,
+            ReconcileOptions::default(),
+        )
+        .unwrap();
+        // Empty `targets.enabled` keeps the original 5 defaults untouched.
+        assert_eq!(default_report.files_written.len(), 5);
+        assert!(!dir.path().join(".zed/settings.json").exists());
+        assert!(!dir.path().join(".jetbrains/acp.json").exists());
+
+        let adapters = resolve_adapters(&[
+            "zed".to_string(),
+            "jetbrains".to_string(),
+            "intellij".to_string(),
+            "idea".to_string(),
+            "rustrover".to_string(),
+        ]);
+        assert_eq!(adapters.len(), 2);
+        assert_eq!(adapters[0].target_id(), "zed");
+        assert_eq!(adapters[1].target_id(), "jetbrains");
+    }
+
+    #[test]
+    fn zed_and_jetbrains_project_acp_configs_with_absolute_binary_and_trampoline() {
+        let dir = tempdir().unwrap();
+        let mut manifest = ProjectManifest::default();
+        manifest.targets.enabled = vec!["zed".to_string(), "jetbrains".to_string()];
+        manifest.mcp.insert(
+            "github".to_string(),
+            McpServerSpec {
+                source: "npm:@modelcontextprotocol/server-github".to_string(),
+                version: None,
+                transport: "stdio".to_string(),
+                command: Some("npx".to_string()),
+                args: vec![
+                    "-y".to_string(),
+                    "@modelcontextprotocol/server-github".to_string(),
+                ],
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                mcp_spec: None,
+                secrets: BTreeMap::from([(
+                    "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+                    "github_pat".to_string(),
+                )]),
+                network_allowlist: Vec::new(),
+                sandbox: None,
+            },
+        );
+        manifest.mcp.insert(
+            "docs".to_string(),
+            McpServerSpec {
+                source: "https://mcp.example.com".to_string(),
+                version: None,
+                transport: "streamable-http".to_string(),
+                command: None,
+                args: Vec::new(),
+                url: Some("https://mcp.example.com/mcp".to_string()),
+                headers: BTreeMap::from([(
+                    "Authorization".to_string(),
+                    "Bearer ${DOCS_TOKEN}".to_string(),
+                )]),
+                env: BTreeMap::new(),
+                mcp_spec: None,
+                secrets: BTreeMap::new(),
+                network_allowlist: Vec::new(),
+                sandbox: None,
+            },
+        );
+
+        let report =
+            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
+                .unwrap();
+        assert_eq!(report.files_written.len(), 2);
+
+        let zed_raw = std::fs::read_to_string(dir.path().join(".zed/settings.json")).unwrap();
+        let zed_json: Value = serde_json::from_str(&zed_raw).unwrap();
+        assert_eq!(
+            zed_json["agent_servers"]["infra-red"]["args"][0],
+            "acp-serve"
+        );
+        assert_eq!(
+            zed_json["agent_servers"]["infra-red"]["args"][1],
+            "--project"
+        );
+        assert!(
+            zed_json["context_servers"]["github"]["args"]
+                .as_array()
+                .unwrap()
+                .windows(2)
+                .any(|w| w[0] == "exec-mcp" && w[1] == "github"),
+            "Zed must trampoline secret stdio servers to `ir exec-mcp`: {zed_raw}"
+        );
+        assert_eq!(
+            zed_json["context_servers"]["docs"]["url"],
+            "https://mcp.example.com/mcp"
+        );
+        assert!(!zed_raw.contains("github_pat"));
+
+        let jb_raw = std::fs::read_to_string(dir.path().join(".jetbrains/acp.json")).unwrap();
+        let jb_json: Value = serde_json::from_str(&jb_raw).unwrap();
+        let jb_cmd = jb_json["agent_servers"]["infra-red"]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            Path::new(jb_cmd).is_absolute(),
+            "JetBrains ACP command must be absolute, got `{jb_cmd}`"
+        );
+        assert_eq!(
+            jb_json["agent_servers"]["infra-red"]["args"][0],
+            "acp-serve"
+        );
+
+        // Relative override must fail closed.
+        let err = JetBrainsAdapter::with_ir_binary(PathBuf::from("relative/ir")).unwrap_err();
+        assert!(err.to_string().contains("absolute"));
+
+        // Custom absolute override renders cleanly.
+        let abs_override = dir.path().join("custom/ir");
+        let jb_custom = JetBrainsAdapter::with_ir_binary(abs_override.clone()).unwrap();
+        let custom_json: Value =
+            serde_json::from_str(&jb_custom.render_acp_config(Some(dir.path())).unwrap()).unwrap();
+        assert_eq!(
+            custom_json["agent_servers"]["infra-red"]["command"]
+                .as_str()
+                .unwrap(),
+            abs_override.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn doctor_detects_plaintext_secrets_in_zed_and_jetbrains_configs() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("infra-red.toml"),
+            "[project]\nname = \"doctor-ir402\"\nschema_version = 1\n\n[targets]\nenabled = [\"zed\", \"jetbrains\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join(".zed")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".jetbrains")).unwrap();
+        std::fs::write(
+            dir.path().join(".zed/settings.json"),
+            r#"{"context_servers":{"s":{"env":{"TOKEN":"ghp_1234567890abcdef123456"}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(".jetbrains/acp.json"),
+            r#"{"agent_servers":{"ir":{"env":{"KEY":"sk-proj-1234567890abcdef123456"}}}}"#,
+        )
+        .unwrap();
+
+        let report = crate::audit_repository(dir.path()).unwrap();
+        assert!(
+            report
+                .plaintext_secret_findings
+                .iter()
+                .any(|f| f.contains(".zed/settings.json")),
+            "expected finding for .zed/settings.json: {:?}",
+            report.plaintext_secret_findings
+        );
+        assert!(
+            report
+                .plaintext_secret_findings
+                .iter()
+                .any(|f| f.contains(".jetbrains/acp.json")),
+            "expected finding for .jetbrains/acp.json: {:?}",
+            report.plaintext_secret_findings
         );
     }
 }

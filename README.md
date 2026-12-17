@@ -28,17 +28,18 @@ From a single declarative manifest (`infra-red.toml`) and deterministic lockfile
 | **L3** | [`crates/infra-red`](crates/infra-red) | Primary CLI binary (`ir`). |
 | **L3** | [`crates/irx`](crates/irx) | Ephemeral one-shot runner & MCP server binary (`irx`). |
 
-## Implemented CLI Commands (Phase 1A – Phase 3)
+## Implemented CLI Commands (Phase 1A – Phase 4)
 
 - `ir init`: Initialize a new `infra-red.toml` manifest.
 - `ir migrate`: Import existing `.mcp.json`, `.codex/config.toml`, `.agents/`, `.vscode/`, and `.cursor/` configs into `infra-red.toml`, scrubbing plaintext secrets.
 - `ir add <spec>`: Add skills, plugins, or MCP servers from `path:`, `git:<url>#rev=<40hex>[&subdir=...]`, `registry:<server>[@<version>]`, or explicit MCP flags into `infra-red.toml` and `infra-red.lock` (with `v1` CAS ingestion).
 - `ir remove <name>`: Remove an MCP server, skill, or plugin from `infra-red.toml` and update `infra-red.lock`.
 - `ir trust [package]`: Inspect and approve quarantined MCP commands/secret bindings (`mcp:<name>`) and plugin lifecycle hooks (`plugin:<name>`).
-- `ir sync [--frozen] [--dry-run] [--force] [--profile <name>]`: Reconcile all enabled targets with drift protection, CAS SHA-256 verification under `--frozen`, and plugin hook quarantine enforcement.
+- `ir sync [--frozen] [--dry-run] [--force] [--profile <name>]`: Reconcile all enabled targets (including Zed `.zed/settings.json` and JetBrains `.jetbrains/acp.json` with absolute `ir` paths) with drift protection, CAS SHA-256 verification under `--frozen`, and plugin hook quarantine enforcement.
 - `ir doctor [--strict]`: Audit MCP token bloat, target drift, plaintext secrets, and transport deprecations.
-- `ir secret {set,list,delete}` & `ir exec-mcp <server>`: Manage project-scoped OS-keyring secrets and inject them at runtime without disk leaks.
+- `ir secret {set,list,delete}` & `ir exec-mcp <server>`: Manage project-scoped OS-keyring secrets, launch stdio servers without disk leaks, and guard outbound HTTP/SOCKS5 traffic through the `ir-secrets` loopback secret-swapping egress proxy.
 - `ir venv` & `ir run [agent] [--profile <name>] [-- <args>...]`: Create `.infrared/` virtual environments and run coding agents inside isolated config roots (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_CONFIG_DIR`) with secret scrubbing.
+- `ir acp-serve [--project <dir>] [--agent <id>] [--profile <name>] [--command <path> -- <args>...]`: Run the ACP v1 Conductor proxy for Zed and JetBrains IDEs driving `claude-agent-acp`, `codex-acp`, and `agy acp` with dynamic profile-scoped MCP injection.
 - `irx --agent <id> [--with <mcp:name|skill:name>] [--sandbox <backend>] [--ro|--rw] [--timeout <secs>] -- <prompt>`: Run ephemeral one-shot sandboxed agent tasks cleanly.
 - `irx serve-mcp [--transport <stdio|streamable-http>] [--bind <addr>]`: Expose `irx_list_catalog` and `irx_run_isolated` as a stateless MCP `2026-07-28` server with SEP-2663 MCP Tasks support.
 
