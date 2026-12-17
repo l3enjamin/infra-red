@@ -310,7 +310,7 @@ fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
         raw.split(';')
             .filter(|e| !e.trim().is_empty())
             .filter_map(|ext| {
-                let norm = ext.trim().trim_start_matches('.');
+                let norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
                 (!norm.is_empty()).then(|| dir.join(format!("{bin_name}.{norm}")))
             })
             .collect()

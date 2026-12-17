@@ -2829,7 +2829,6 @@ dependencies = [
  "ir-core",
  "ir-manifest",
  "ir-runtime",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",

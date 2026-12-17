@@ -131,7 +131,20 @@ impl JetBrainsAdapter {
 
     /// Renders `.jetbrains/acp.json` using this adapter's configured or resolved absolute `ir` binary.
     pub fn render_acp_config(&self, project_root: Option<&Path>) -> IrResult<String> {
-        render_jetbrains_acp(project_root, self.ir_binary_override.as_deref())
+        self.render_acp_config_for_profile(project_root, None)
+    }
+
+    /// Renders `.jetbrains/acp.json` with an optional `--profile <name>` passed to `ir acp-serve`.
+    pub fn render_acp_config_for_profile(
+        &self,
+        project_root: Option<&Path>,
+        profile_name: Option<&str>,
+    ) -> IrResult<String> {
+        render_jetbrains_acp(
+            project_root,
+            profile_name,
+            self.ir_binary_override.as_deref(),
+        )
     }
 }
 
@@ -207,6 +220,20 @@ pub fn resolve_adapters(enabled: &[String]) -> Vec<Arc<dyn TargetAdapter>> {
     adapters
 }
 
+/// Returns the canonical repository-relative config file path for a canonical target ID.
+pub fn target_config_rel_path(canonical_target: &str) -> Option<&'static str> {
+    match canonical_target {
+        "claude-code" => Some(".mcp.json"),
+        "codex" => Some(".codex/config.toml"),
+        "antigravity" => Some(".agents/mcp_config.json"),
+        "vscode" => Some(".vscode/mcp.json"),
+        "cursor" => Some(".cursor/mcp.json"),
+        "zed" => Some(".zed/settings.json"),
+        "jetbrains" => Some(".jetbrains/acp.json"),
+        _ => None,
+    }
+}
+
 /// Renders the relative target MCP config path and file contents for a canonical target ID.
 pub fn render_target_config(
     canonical_target: &str,
@@ -223,6 +250,24 @@ pub fn render_target_config_for_project(
     project_root: Option<&Path>,
     mcp_servers: &BTreeMap<String, McpServerSpec>,
     use_trampoline: bool,
+) -> IrResult<Option<(&'static str, String)>> {
+    render_target_config_with_options(
+        canonical_target,
+        project_root,
+        None,
+        mcp_servers,
+        use_trampoline,
+        None,
+    )
+}
+
+fn render_target_config_with_options(
+    canonical_target: &str,
+    project_root: Option<&Path>,
+    profile_name: Option<&str>,
+    mcp_servers: &BTreeMap<String, McpServerSpec>,
+    use_trampoline: bool,
+    ir_binary_override: Option<&Path>,
 ) -> IrResult<Option<(&'static str, String)>> {
     let rendered = match canonical_target {
         "claude-code" => (
@@ -247,11 +292,17 @@ pub fn render_target_config_for_project(
         ),
         "zed" => (
             ".zed/settings.json",
-            render_zed_settings(project_root, mcp_servers, use_trampoline)?,
+            render_zed_settings(
+                project_root,
+                profile_name,
+                mcp_servers,
+                use_trampoline,
+                ir_binary_override,
+            )?,
         ),
         "jetbrains" => (
             ".jetbrains/acp.json",
-            render_jetbrains_acp(project_root, None)?,
+            render_jetbrains_acp(project_root, profile_name, ir_binary_override)?,
         ),
         _ => return Ok(None),
     };
@@ -265,6 +316,18 @@ pub fn project_manifest_to_targets(
     manifest: &ProjectManifest,
     profile_name: Option<&str>,
     options: ReconcileOptions,
+) -> IrResult<ReconcileReport> {
+    project_manifest_to_targets_with_ir_binary(project_root, manifest, profile_name, options, None)
+}
+
+/// Projects a [`ProjectManifest`] into all enabled targets while optionally overriding the `ir`
+/// binary path embedded in Zed and JetBrains configurations.
+pub fn project_manifest_to_targets_with_ir_binary(
+    project_root: &Path,
+    manifest: &ProjectManifest,
+    profile_name: Option<&str>,
+    options: ReconcileOptions,
+    ir_binary_override: Option<&Path>,
 ) -> IrResult<ReconcileReport> {
     let (mcp_servers, skills) = manifest.filter_for_profile(profile_name)?;
     let use_trampoline = manifest
@@ -344,11 +407,13 @@ pub fn project_manifest_to_targets(
             continue;
         }
 
-        let Some((rel_path, content)) = render_target_config_for_project(
+        let Some((rel_path, content)) = render_target_config_with_options(
             canonical,
             Some(project_root),
+            profile_name,
             &mcp_servers,
             use_trampoline,
+            ir_binary_override,
         )?
         else {
             continue;
@@ -690,6 +755,23 @@ fn render_json_mcp(
 /// Resolves an absolute path to the `ir` executable for IDE ACP configurations (notably JetBrains,
 /// which launches agents without a login shell `PATH`).
 pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf> {
+    let env_override = std::env::var("IR_BINARY_PATH").ok();
+    let current_exe = std::env::current_exe().ok();
+    let path_var = std::env::var_os("PATH");
+    resolve_ir_binary_path_with_inputs(
+        override_path,
+        env_override.as_deref(),
+        current_exe.as_deref(),
+        path_var.as_deref(),
+    )
+}
+
+fn resolve_ir_binary_path_with_inputs(
+    override_path: Option<&Path>,
+    env_override: Option<&str>,
+    current_exe: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+) -> IrResult<PathBuf> {
     if let Some(explicit) = override_path {
         if !explicit.is_absolute() {
             return Err(IrError::Other(anyhow::anyhow!(
@@ -700,7 +782,7 @@ pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf>
         return Ok(canonical_display_path(explicit));
     }
 
-    if let Ok(env_bin) = std::env::var("IR_BINARY_PATH") {
+    if let Some(env_bin) = env_override {
         let trimmed = env_bin.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -718,7 +800,7 @@ pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf>
     #[cfg(not(windows))]
     let ir_bin_name = "ir";
 
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         let is_ir = exe
             .file_stem()
             .and_then(|s| s.to_str())
@@ -733,12 +815,12 @@ pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf>
                 }
             });
         if is_ir && exe.is_absolute() {
-            return Ok(canonical_display_path(&exe));
+            return Ok(canonical_display_path(exe));
         }
     }
 
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var).filter(|d| !d.as_os_str().is_empty()) {
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var).filter(|d| !d.as_os_str().is_empty()) {
             if let Some(found) = find_executable_in_dir(&dir, "ir")
                 && found.is_absolute()
             {
@@ -747,7 +829,7 @@ pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf>
         }
     }
 
-    if let Ok(exe) = std::env::current_exe()
+    if let Some(exe) = current_exe
         && let Some(parent) = exe.parent()
     {
         let sibling = parent.join(ir_bin_name);
@@ -758,12 +840,9 @@ pub fn resolve_ir_binary_path(override_path: Option<&Path>) -> IrResult<PathBuf>
             && let Some(grandparent) = parent.parent()
         {
             let target_bin = grandparent.join(ir_bin_name);
-            if target_bin.is_absolute() {
+            if is_executable_file(&target_bin) && target_bin.is_absolute() {
                 return Ok(canonical_display_path(&target_bin));
             }
-        }
-        if sibling.is_absolute() {
-            return Ok(canonical_display_path(&sibling));
         }
     }
 
@@ -813,7 +892,7 @@ fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
         raw.split(';')
             .filter(|e| !e.trim().is_empty())
             .filter_map(|ext| {
-                let norm = ext.trim().trim_start_matches('.');
+                let norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
                 (!norm.is_empty()).then(|| dir.join(format!("{bin_name}.{norm}")))
             })
             .collect()
@@ -844,10 +923,12 @@ fn is_executable_file(path: &Path) -> bool {
 
 fn render_zed_settings(
     project_root: Option<&Path>,
+    profile_name: Option<&str>,
     servers: &BTreeMap<String, McpServerSpec>,
     use_trampoline: bool,
+    ir_binary_override: Option<&Path>,
 ) -> IrResult<String> {
-    let ir_cmd = resolve_ir_binary_path(None)
+    let ir_cmd = resolve_ir_binary_path(ir_binary_override)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| "ir".to_string());
 
@@ -855,6 +936,10 @@ fn render_zed_settings(
     if let Some(root) = project_root {
         acp_args.push("--project".to_string());
         acp_args.push(canonical_display_path(root).to_string_lossy().into_owned());
+    }
+    if let Some(profile) = profile_name {
+        acp_args.push("--profile".to_string());
+        acp_args.push(profile.to_string());
     }
 
     let mut context_servers = Map::new();
@@ -924,6 +1009,7 @@ fn render_zed_settings(
 
 fn render_jetbrains_acp(
     project_root: Option<&Path>,
+    profile_name: Option<&str>,
     ir_binary_override: Option<&Path>,
 ) -> IrResult<String> {
     let ir_bin = resolve_ir_binary_path(ir_binary_override)?;
@@ -938,6 +1024,10 @@ fn render_jetbrains_acp(
     if let Some(root) = project_root {
         args.push("--project".to_string());
         args.push(canonical_display_path(root).to_string_lossy().into_owned());
+    }
+    if let Some(profile) = profile_name {
+        args.push("--profile".to_string());
+        args.push(profile.to_string());
     }
 
     let root = json!({
@@ -1597,13 +1687,40 @@ mod tests {
             },
         );
 
-        let report =
-            project_manifest_to_targets(dir.path(), &manifest, None, ReconcileOptions::default())
-                .unwrap();
+        #[cfg(windows)]
+        let fake_ir_name = "ir.exe";
+        #[cfg(not(windows))]
+        let fake_ir_name = "ir";
+        let fake_ir = dir.path().join("bin").join(fake_ir_name);
+        std::fs::create_dir_all(fake_ir.parent().unwrap()).unwrap();
+        std::fs::write(&fake_ir, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&fake_ir).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_ir, perms).unwrap();
+        }
+        let expected_ir = canonical_display_path(&fake_ir);
+
+        let report = project_manifest_to_targets_with_ir_binary(
+            dir.path(),
+            &manifest,
+            None,
+            ReconcileOptions::default(),
+            Some(&expected_ir),
+        )
+        .unwrap();
         assert_eq!(report.files_written.len(), 2);
 
         let zed_raw = std::fs::read_to_string(dir.path().join(".zed/settings.json")).unwrap();
         let zed_json: Value = serde_json::from_str(&zed_raw).unwrap();
+        assert_eq!(
+            zed_json["agent_servers"]["infra-red"]["command"]
+                .as_str()
+                .unwrap(),
+            expected_ir.to_string_lossy()
+        );
         assert_eq!(
             zed_json["agent_servers"]["infra-red"]["args"][0],
             "acp-serve"
@@ -1635,6 +1752,7 @@ mod tests {
             Path::new(jb_cmd).is_absolute(),
             "JetBrains ACP command must be absolute, got `{jb_cmd}`"
         );
+        assert_eq!(jb_cmd, expected_ir.to_string_lossy());
         assert_eq!(
             jb_json["agent_servers"]["infra-red"]["args"][0],
             "acp-serve"
@@ -1653,7 +1771,151 @@ mod tests {
             custom_json["agent_servers"]["infra-red"]["command"]
                 .as_str()
                 .unwrap(),
-            abs_override.to_string_lossy()
+            canonical_display_path(&abs_override).to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn resolve_ir_binary_path_fails_closed_when_missing_or_non_executable() {
+        let dir = tempdir().unwrap();
+        let test_bin = dir.path().join("deps").join("ir_targets_test");
+        std::fs::create_dir_all(test_bin.parent().unwrap()).unwrap();
+        std::fs::write(&test_bin, "not-ir").unwrap();
+
+        // When no override, no IR_BINARY_PATH, empty PATH, and no built sibling/grandparent `ir`,
+        // resolution must fail closed instead of returning a nonexistent path.
+        let err = resolve_ir_binary_path_with_inputs(
+            None,
+            None,
+            Some(&test_bin),
+            Some(std::ffi::OsStr::new("")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("failed to resolve"));
+
+        // Once executable `ir` exists in grandparent (`deps/../ir`), it is discovered cleanly.
+        #[cfg(windows)]
+        let ir_name = "ir.exe";
+        #[cfg(not(windows))]
+        let ir_name = "ir";
+        let built_ir = dir.path().join(ir_name);
+        std::fs::write(&built_ir, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // First verify non-executable file is NOT accepted on Unix.
+            let non_exec = resolve_ir_binary_path_with_inputs(
+                None,
+                None,
+                Some(&test_bin),
+                Some(std::ffi::OsStr::new("")),
+            );
+            assert!(non_exec.is_err());
+
+            let mut perms = std::fs::metadata(&built_ir).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&built_ir, perms).unwrap();
+        }
+        let resolved = resolve_ir_binary_path_with_inputs(
+            None,
+            None,
+            Some(&test_bin),
+            Some(std::ffi::OsStr::new("")),
+        )
+        .unwrap();
+        assert_eq!(resolved, canonical_display_path(&built_ir));
+    }
+
+    #[test]
+    fn zed_and_jetbrains_propagate_profile_flag_into_agent_servers() {
+        let dir = tempdir().unwrap();
+        let mut manifest = ProjectManifest::default();
+        manifest.targets.enabled = vec!["zed".to_string(), "jetbrains".to_string()];
+        manifest.mcp.insert(
+            "github".to_string(),
+            McpServerSpec {
+                source: "npm:@modelcontextprotocol/server-github".to_string(),
+                version: None,
+                transport: "stdio".to_string(),
+                command: Some("npx".to_string()),
+                args: Vec::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                mcp_spec: None,
+                secrets: BTreeMap::new(),
+                network_allowlist: Vec::new(),
+                sandbox: None,
+            },
+        );
+        manifest.mcp.insert(
+            "extra".to_string(),
+            McpServerSpec {
+                source: "npm:extra".to_string(),
+                version: None,
+                transport: "stdio".to_string(),
+                command: Some("npx".to_string()),
+                args: Vec::new(),
+                url: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                mcp_spec: None,
+                secrets: BTreeMap::new(),
+                network_allowlist: Vec::new(),
+                sandbox: None,
+            },
+        );
+        manifest.profiles.insert(
+            "minimal".to_string(),
+            ir_manifest::manifest::ProfileSpec {
+                mcp: vec!["github".to_string()],
+                skills: Vec::new(),
+                sandbox: None,
+            },
+        );
+
+        let fake_ir = dir.path().join("ir");
+        std::fs::write(&fake_ir, "ir").unwrap();
+
+        project_manifest_to_targets_with_ir_binary(
+            dir.path(),
+            &manifest,
+            Some("minimal"),
+            ReconcileOptions::default(),
+            Some(&fake_ir),
+        )
+        .unwrap();
+
+        let zed_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".zed/settings.json")).unwrap(),
+        )
+        .unwrap();
+        let zed_args: Vec<&str> = zed_json["agent_servers"]["infra-red"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            zed_args.windows(2).any(|w| w == ["--profile", "minimal"]),
+            "Zed agent_servers must preserve --profile minimal: {zed_args:?}"
+        );
+        assert!(zed_json["context_servers"].get("github").is_some());
+        assert!(zed_json["context_servers"].get("extra").is_none());
+
+        let jb_json: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join(".jetbrains/acp.json")).unwrap(),
+        )
+        .unwrap();
+        let jb_args: Vec<&str> = jb_json["agent_servers"]["infra-red"]["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            jb_args.windows(2).any(|w| w == ["--profile", "minimal"]),
+            "JetBrains agent_servers must preserve --profile minimal: {jb_args:?}"
         );
     }
 

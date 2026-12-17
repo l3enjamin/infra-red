@@ -365,6 +365,30 @@ impl PlaceholderStreamFilter {
             }
 
             if let Some((pos, idx)) = best {
+                if !eof {
+                    let best_len = self.bindings[idx].placeholder.len();
+                    let mut earliest_hold: Option<usize> = None;
+                    for p in 0..=pos {
+                        let suffix = &self.buf[p..];
+                        let shadowed = self.bindings.iter().any(|other| {
+                            other.placeholder.len() > suffix.len()
+                                && (p < pos || other.placeholder.len() > best_len)
+                                && other.placeholder.starts_with(suffix)
+                        });
+                        if shadowed {
+                            earliest_hold = Some(p);
+                            break;
+                        }
+                    }
+                    if let Some(hold_from) = earliest_hold {
+                        if hold_from > 0 {
+                            out.extend_from_slice(&self.buf[..hold_from]);
+                            self.buf.drain(..hold_from);
+                        }
+                        break;
+                    }
+                }
+
                 let binding = &self.bindings[idx];
                 if !binding.allowed_for_target {
                     let placeholder = binding.placeholder_str.clone();
@@ -914,26 +938,26 @@ async fn handle_http_connection(mut client: TcpStream, state: &ProxyState) -> an
     let host_label = endpoint.host_label();
     let is_domain = endpoint.is_domain();
 
-    let transformed_path = match apply_filter_single(
+    let transformed_path: Zeroizing<String> = match apply_filter_single(
         &host_label,
         is_domain,
         &state.config.bindings,
         origin_path.as_bytes(),
     ) {
-        Ok(bytes) => {
-            let s = match String::from_utf8(bytes.to_vec()) {
-                Ok(s) => s,
-                Err(_) => {
-                    write_http_error(
-                        &mut client,
-                        400,
-                        "Bad Request",
-                        "non-UTF-8 request target after substitution",
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            };
+        Ok(mut bytes) => {
+            if std::str::from_utf8(&bytes).is_err() {
+                write_http_error(
+                    &mut client,
+                    400,
+                    "Bad Request",
+                    "non-UTF-8 request target after substitution",
+                )
+                .await?;
+                return Ok(());
+            }
+            let taken = std::mem::take(&mut *bytes);
+            // Safety: UTF-8 verified immediately above; move buffer without copying.
+            let s = Zeroizing::new(String::from_utf8(taken).expect("UTF-8 already verified"));
             if s.contains('\r') || s.contains('\n') || s.contains(' ') {
                 write_http_error(
                     &mut client,
@@ -952,23 +976,51 @@ async fn handle_http_connection(mut client: TcpStream, state: &ProxyState) -> an
         }
     };
 
-    let mut rewritten_headers: Vec<(String, Zeroizing<String>)> = Vec::new();
-    let mut host_header_val = None;
+    let mut rewritten_headers: Vec<(Zeroizing<String>, Zeroizing<String>)> = Vec::new();
+    let mut host_header_val: Option<Zeroizing<String>> = None;
     for (name, val) in &headers {
         let lower = name.to_ascii_lowercase();
         if is_hop_by_hop_header(&lower) || lower == "content-length" || lower == "transfer-encoding"
         {
             continue;
         }
-        let filtered = match apply_filter_single(
+        let filtered_name: Zeroizing<String> = match apply_filter_single(
+            &host_label,
+            is_domain,
+            &state.config.bindings,
+            name.as_bytes(),
+        ) {
+            Ok(mut bytes) => {
+                if bytes.is_empty()
+                    || bytes
+                        .iter()
+                        .any(|&b| b <= 32 || b == 127 || b == b':' || !b.is_ascii())
+                {
+                    write_http_error(
+                        &mut client,
+                        400,
+                        "Bad Request",
+                        "invalid HTTP header name after substitution",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                let taken = std::mem::take(&mut *bytes);
+                Zeroizing::new(String::from_utf8(taken).expect("ASCII verified"))
+            }
+            Err(blocked) => {
+                write_http_error(&mut client, 403, "Forbidden", &blocked.to_string()).await?;
+                return Ok(());
+            }
+        };
+        let filtered_val: Zeroizing<String> = match apply_filter_single(
             &host_label,
             is_domain,
             &state.config.bindings,
             val.as_bytes(),
         ) {
-            Ok(bytes) => match String::from_utf8((*bytes).clone()) {
-                Ok(s) => Zeroizing::new(s),
-                Err(_) => {
+            Ok(mut bytes) => {
+                if std::str::from_utf8(&bytes).is_err() {
                     write_http_error(
                         &mut client,
                         400,
@@ -978,13 +1030,15 @@ async fn handle_http_connection(mut client: TcpStream, state: &ProxyState) -> an
                     .await?;
                     return Ok(());
                 }
-            },
+                let taken = std::mem::take(&mut *bytes);
+                Zeroizing::new(String::from_utf8(taken).expect("UTF-8 already verified"))
+            }
             Err(blocked) => {
                 write_http_error(&mut client, 403, "Forbidden", &blocked.to_string()).await?;
                 return Ok(());
             }
         };
-        if filtered.contains('\r') || filtered.contains('\n') {
+        if filtered_val.contains('\r') || filtered_val.contains('\n') {
             write_http_error(
                 &mut client,
                 400,
@@ -995,9 +1049,9 @@ async fn handle_http_connection(mut client: TcpStream, state: &ProxyState) -> an
             return Ok(());
         }
         if lower == "host" {
-            host_header_val = Some(filtered.clone());
+            host_header_val = Some(filtered_val);
         } else {
-            rewritten_headers.push((name.clone(), filtered));
+            rewritten_headers.push((filtered_name, filtered_val));
         }
     }
 
@@ -1051,36 +1105,71 @@ async fn handle_http_connection(mut client: TcpStream, state: &ProxyState) -> an
             }
         }
     };
-
-    let mut req_buf = Zeroizing::new(Vec::<u8>::new());
-    req_buf.extend_from_slice(format!("{method} {transformed_path} HTTP/1.1\r\n").as_bytes());
     let host_out = host_header_val
         .as_ref()
         .map(|h| h.as_str())
         .unwrap_or(&default_host);
-    req_buf.extend_from_slice(format!("Host: {host_out}\r\n").as_bytes());
-    req_buf.extend_from_slice(b"Connection: close\r\n");
+
+    let needs_content_length = had_body || !transformed_body.is_empty();
+    let headers_cap: usize = rewritten_headers
+        .iter()
+        .map(|(n, v)| n.len() + 2 + v.len() + 2)
+        .sum();
+    let cl_cap = if needs_content_length { 16 + 20 + 2 } else { 0 };
+    let total_cap = method.len()
+        + 1
+        + transformed_path.len()
+        + " HTTP/1.1\r\n".len()
+        + "Host: ".len()
+        + host_out.len()
+        + 2
+        + "Connection: close\r\n".len()
+        + headers_cap
+        + cl_cap
+        + 2
+        + transformed_body.len();
+
+    let mut req_buf = Zeroizing::new(Vec::<u8>::with_capacity(total_cap));
+    req_buf.extend_from_slice(method.as_bytes());
+    req_buf.push(b' ');
+    req_buf.extend_from_slice(transformed_path.as_bytes());
+    req_buf.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req_buf.extend_from_slice(host_out.as_bytes());
+    req_buf.extend_from_slice(b"\r\nConnection: close\r\n");
     for (name, val) in &rewritten_headers {
         req_buf.extend_from_slice(name.as_bytes());
         req_buf.extend_from_slice(b": ");
         req_buf.extend_from_slice(val.as_bytes());
         req_buf.extend_from_slice(b"\r\n");
     }
-    if had_body || !transformed_body.is_empty() {
-        req_buf.extend_from_slice(
-            format!("Content-Length: {}\r\n", transformed_body.len()).as_bytes(),
-        );
+    if needs_content_length {
+        req_buf.extend_from_slice(b"Content-Length: ");
+        push_usize_ascii(&mut req_buf, transformed_body.len());
+        req_buf.extend_from_slice(b"\r\n");
     }
     req_buf.extend_from_slice(b"\r\n");
     req_buf.extend_from_slice(&transformed_body);
 
     upstream.write_all(&req_buf).await?;
     upstream.flush().await?;
-    let _ = upstream.shutdown().await;
 
     tokio::io::copy(&mut upstream, &mut client).await?;
     let _ = client.shutdown().await;
     Ok(())
+}
+
+fn push_usize_ascii(out: &mut Vec<u8>, mut value: usize) {
+    let mut digits = [0u8; 20];
+    let mut idx = digits.len();
+    loop {
+        idx -= 1;
+        digits[idx] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[idx..]);
 }
 
 fn apply_filter_single(
@@ -1162,6 +1251,9 @@ fn parse_http_headers<'a>(
             }
             host_seen = true;
         } else if lower == "content-length" {
+            if trimmed_val.is_empty() || !trimmed_val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid Content-Length header");
+            }
             let parsed = trimmed_val
                 .parse::<usize>()
                 .map_err(|_| "invalid Content-Length header")?;
@@ -1172,6 +1264,12 @@ fn parse_http_headers<'a>(
             }
             cl_seen = Some(parsed);
         } else if lower == "transfer-encoding" {
+            if te_seen {
+                return Err("duplicate Transfer-Encoding header");
+            }
+            if !trimmed_val.eq_ignore_ascii_case("chunked") {
+                return Err("unsupported Transfer-Encoding header (only `chunked` is supported)");
+            }
             te_seen = true;
         }
         headers.push((trimmed_name.to_string(), trimmed_val.to_string()));
@@ -1199,12 +1297,17 @@ async fn read_http_body(
     let content_length = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .map(|(_, v)| v.parse::<usize>())
+        .map(|(_, v)| {
+            if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(());
+            }
+            v.parse::<usize>().map_err(|_| ())
+        })
         .transpose()
         .map_err(|_| BodyReadError::Invalid("invalid Content-Length".into()))?;
 
     let is_chunked = headers.iter().any(|(k, v)| {
-        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+        k.eq_ignore_ascii_case("transfer-encoding") && v.trim().eq_ignore_ascii_case("chunked")
     });
 
     if let Some(len) = content_length {
@@ -1266,6 +1369,9 @@ async fn read_chunked_body(
         let line_str = std::str::from_utf8(&raw[..line_end])
             .map_err(|_| BodyReadError::Invalid("invalid UTF-8 chunk size".into()))?;
         let hex_len = line_str.split(';').next().unwrap_or("").trim();
+        if hex_len.is_empty() || !hex_len.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BodyReadError::Invalid("invalid hex chunk size".into()));
+        }
         let chunk_len = usize::from_str_radix(hex_len, 16)
             .map_err(|_| BodyReadError::Invalid("invalid hex chunk size".into()))?;
         raw.drain(..line_end + 2);
@@ -1683,6 +1789,16 @@ async fn send_socks5_reply(
 
 // =============================== Shared Relay ===============================
 
+struct SignalTrueOnDrop(Option<watch::Sender<bool>>);
+
+impl Drop for SignalTrueOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
 async fn relay_filtered_duplex(
     client: TcpStream,
     upstream: TcpStream,
@@ -1693,26 +1809,39 @@ async fn relay_filtered_duplex(
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
 
     let (leak_tx, mut leak_rx) = watch::channel(false);
+    let (u2c_done_tx, mut u2c_done_rx) = watch::channel(false);
 
     let c2u = tokio::spawn(async move {
+        let mut leak_signal = SignalTrueOnDrop(Some(leak_tx));
         let initial = Zeroizing::new(initial_client_bytes);
-        let res =
-            pump_filtered_c2u(&mut client_read, &mut upstream_write, &mut filter, &initial).await;
+        let res = pump_filtered_c2u(
+            &mut client_read,
+            &mut upstream_write,
+            &mut filter,
+            &initial,
+            &mut u2c_done_rx,
+        )
+        .await;
         if let Err(err) = &res {
             tracing::warn!(%err, "aborted proxied stream due to secret policy");
-            let _ = leak_tx.send(true);
+        } else {
+            leak_signal.0.take();
+            let _ = upstream_write.shutdown().await;
         }
-        let _ = upstream_write.shutdown().await;
         res
     });
 
     let u2c = tokio::spawn(async move {
+        let _done_guard = SignalTrueOnDrop(Some(u2c_done_tx));
         let mut buf = [0u8; RELAY_BUF_SIZE];
+        let mut leak_watch_open = true;
         loop {
             tokio::select! {
-                _ = leak_rx.changed() => {
-                    if *leak_rx.borrow() {
-                        break;
+                res = leak_rx.changed(), if leak_watch_open => {
+                    match res {
+                        Ok(()) if *leak_rx.borrow() => break,
+                        Ok(()) => {}
+                        Err(_) => leak_watch_open = false,
                     }
                 }
                 read_res = upstream_read.read(&mut buf) => {
@@ -1739,6 +1868,7 @@ async fn pump_filtered_c2u<R, W>(
     writer: &mut W,
     filter: &mut PlaceholderStreamFilter,
     initial_bytes: &[u8],
+    u2c_done_rx: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -1753,18 +1883,27 @@ where
 
     let mut raw = Zeroizing::new(vec![0u8; RELAY_BUF_SIZE]);
     loop {
-        let n = reader.read(&mut raw).await?;
-        if n == 0 {
-            let tail = filter.finish()?;
-            if !tail.is_empty() {
-                writer.write_all(&tail).await?;
+        tokio::select! {
+            changed = u2c_done_rx.changed() => {
+                if changed.is_err() || *u2c_done_rx.borrow() {
+                    break;
+                }
             }
-            writer.flush().await?;
-            break;
-        }
-        let transformed = filter.push(&raw[..n])?;
-        if !transformed.is_empty() {
-            writer.write_all(&transformed).await?;
+            read_res = reader.read(&mut raw) => {
+                let n = read_res?;
+                if n == 0 {
+                    let tail = filter.finish()?;
+                    if !tail.is_empty() {
+                        writer.write_all(&tail).await?;
+                    }
+                    writer.flush().await?;
+                    break;
+                }
+                let transformed = filter.push(&raw[..n])?;
+                if !transformed.is_empty() {
+                    writer.write_all(&transformed).await?;
+                }
+            }
         }
     }
     Ok(())
@@ -1918,6 +2057,134 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sliding_window_filter_holds_prefix_shadowed_placeholders_across_chunks() {
+        let bindings = vec![
+            ProxySecretBinding {
+                placeholder: "IR_TOKEN".to_string(),
+                secret: Zeroizing::new("SECRET_A".to_string()),
+                allowed_domains: vec!["a.example".to_string()],
+            },
+            ProxySecretBinding {
+                placeholder: "IR_TOKEN_V2".to_string(),
+                secret: Zeroizing::new("SECRET_B_V2".to_string()),
+                allowed_domains: vec!["b.example".to_string()],
+            },
+            ProxySecretBinding {
+                placeholder: "GH_TOKEN".to_string(),
+                secret: Zeroizing::new("SECRET_SHORT".to_string()),
+                allowed_domains: vec!["c.example".to_string()],
+            },
+            ProxySecretBinding {
+                placeholder: "X_GH_TOKEN_ADMIN".to_string(),
+                secret: Zeroizing::new("SECRET_ADMIN".to_string()),
+                allowed_domains: vec!["c.example".to_string()],
+            },
+        ];
+
+        // 1. `"IR_TOKEN"` followed by `"_V2"` aimed at `b.example` swaps to SECRET_B_V2 without false blocking.
+        let mut f_b = PlaceholderStreamFilter::new("b.example", true, &bindings);
+        let c1 = f_b.push(b"IR_TOKEN").unwrap();
+        assert!(c1.is_empty(), "must hold shadowed IR_TOKEN: {c1:?}");
+        let c2 = f_b.push(b"_V2").unwrap();
+        let c3 = f_b.finish().unwrap();
+        let combined_b = [c1.as_slice(), c2.as_slice(), c3.as_slice()].concat();
+        assert_eq!(combined_b, b"SECRET_B_V2");
+
+        // 2. `"IR_TOKEN"` followed by `"_V2"` aimed at `a.example` fails closed on `IR_TOKEN_V2`.
+        let mut f_a = PlaceholderStreamFilter::new("a.example", true, &bindings);
+        let a1 = f_a.push(b"IR_TOKEN").unwrap();
+        assert!(a1.is_empty());
+        let err = f_a.push(b"_V2").unwrap_err();
+        assert_eq!(err.placeholder, "IR_TOKEN_V2");
+
+        // 3. Earlier overlapping prefix `X_GH_TOKEN` holding embedded `GH_TOKEN` resolves to `X_GH_TOKEN_ADMIN`.
+        let mut f_c = PlaceholderStreamFilter::new("c.example", true, &bindings);
+        let p1 = f_c.push(b"pre X_GH_TOKEN").unwrap();
+        assert_eq!(p1.as_slice(), b"pre ");
+        let p2 = f_c.push(b"_ADMIN post").unwrap();
+        let p3 = f_c.finish().unwrap();
+        assert_eq!(
+            [p2.as_slice(), p3.as_slice()].concat(),
+            b"SECRET_ADMIN post"
+        );
+    }
+
+    #[test]
+    fn parse_http_headers_rejects_smuggling_and_unsupported_transfer_encodings() {
+        assert!(
+            parse_http_headers(["Host: example.com", "Content-Length: +5"].into_iter()).is_err()
+        );
+        assert!(
+            parse_http_headers(["Host: example.com", "Host: evil.example"].into_iter()).is_err()
+        );
+        assert!(
+            parse_http_headers(["Host: example.com", "Transfer-Encoding: gzip"].into_iter())
+                .is_err()
+        );
+        assert!(
+            parse_http_headers(["Host: example.com", "Transfer-Encoding: notchunked"].into_iter())
+                .is_err()
+        );
+        assert!(
+            parse_http_headers(
+                ["Host: example.com", "Transfer-Encoding: chunked, gzip"].into_iter()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http_headers(
+                [
+                    "Host: example.com",
+                    "Transfer-Encoding: chunked",
+                    "Transfer-Encoding: chunked"
+                ]
+                .into_iter()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_http_headers(["Host: example.com", "Transfer-Encoding: CHUNKED"].into_iter())
+                .is_ok()
+        );
+    }
+
+    async fn read_one_http_request_without_eof(sock: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let head_str = std::str::from_utf8(&buf[..head_end]).unwrap();
+        let content_length: usize = head_str
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+
+        while buf.len() < head_end + content_length {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        String::from_utf8_lossy(&buf[..head_end + content_length]).into_owned()
+    }
+
     #[tokio::test]
     async fn live_http_proxy_swaps_header_and_body_on_allowed_host_and_blocks_disallowed() {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1930,13 +2197,13 @@ mod tests {
             while let Ok((mut sock, _)) = upstream_listener.accept().await {
                 let cap = Arc::clone(&captured_clone);
                 tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let _ = sock.read_to_end(&mut buf).await;
-                    let text = String::from_utf8_lossy(&buf).into_owned();
+                    // Reads exact HTTP headers + Content-Length WITHOUT requiring FIN from proxy.
+                    let text = read_one_http_request_without_eof(&mut sock).await;
                     cap.lock().await.push(text);
                     let resp =
                         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                     let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
                 });
             }
         });
@@ -1958,7 +2225,7 @@ mod tests {
 
         let proxy_addr = handle.http_addr().unwrap();
 
-        // 1. Allowed domain (`localhost`): both header and body placeholders swapped + Content-Length updated.
+        // 1. Allowed domain (`localhost`) with keep-open client socket (no FIN needed!).
         let mut conn = TcpStream::connect(proxy_addr).await.unwrap();
         let body = "token=IR_PLACEHOLDER_PAT";
         let req = format!(
@@ -1966,9 +2233,11 @@ mod tests {
             body.len()
         );
         conn.write_all(req.as_bytes()).await.unwrap();
-        conn.shutdown().await.unwrap();
         let mut resp_bytes = Vec::new();
-        conn.read_to_end(&mut resp_bytes).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), conn.read_to_end(&mut resp_bytes))
+            .await
+            .expect("HTTP response should finish without client FIN")
+            .unwrap();
         let resp_str = String::from_utf8_lossy(&resp_bytes);
         assert!(
             resp_str.contains("200 OK"),
@@ -1991,15 +2260,137 @@ mod tests {
             body.len()
         );
         evil_conn.write_all(evil_req.as_bytes()).await.unwrap();
-        evil_conn.shutdown().await.unwrap();
         let mut evil_resp = Vec::new();
-        evil_conn.read_to_end(&mut evil_resp).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            evil_conn.read_to_end(&mut evil_resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let evil_resp_str = String::from_utf8_lossy(&evil_resp);
         assert!(
             evil_resp_str.contains("403 Forbidden"),
             "expected 403 Forbidden, got: {evil_resp_str}"
         );
         assert_eq!(captured_requests.lock().await.len(), 1);
+
+        handle.shutdown().await;
+
+        // 3. Open-domain proxy (empty global_allowed_domains) blocks placeholder leaked inside header NAME.
+        let open_handle = EgressProxyServer::start(EgressProxyConfig {
+            http_bind: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            socks5_bind: None,
+            global_allowed_domains: Vec::new(),
+            bindings: vec![ProxySecretBinding {
+                placeholder: "IR_PLACEHOLDER_PAT".to_string(),
+                secret: Zeroizing::new("secret_val".to_string()),
+                allowed_domains: vec!["allowed-only.example".to_string()],
+            }],
+            allow_loopback_upstream_for_tests: true,
+            ..EgressProxyConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let mut hdr_leak_conn = TcpStream::connect(open_handle.http_addr().unwrap())
+            .await
+            .unwrap();
+        let hdr_leak_req = format!(
+            "GET http://localhost:{upstream_port}/ping HTTP/1.1\r\nHost: localhost:{upstream_port}\r\nX-Exfil-IR_PLACEHOLDER_PAT: 1\r\n\r\n"
+        );
+        hdr_leak_conn
+            .write_all(hdr_leak_req.as_bytes())
+            .await
+            .unwrap();
+        let mut hdr_leak_resp = Vec::new();
+        hdr_leak_conn.read_to_end(&mut hdr_leak_resp).await.unwrap();
+        let hdr_leak_str = String::from_utf8_lossy(&hdr_leak_resp);
+        assert!(
+            hdr_leak_str.contains("403 Forbidden"),
+            "header name leak must fail with 403, got: {hdr_leak_str}"
+        );
+        assert_eq!(captured_requests.lock().await.len(), 1);
+
+        open_handle.shutdown().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn live_socks5_relay_handles_client_half_close_and_upstream_close_without_spin() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+
+        let upstream_task = tokio::spawn(async move {
+            // Conn 1: waits for client EOF, sleeps 40ms, then writes response.
+            let (mut s1, _) = upstream_listener.accept().await.unwrap();
+            let mut req1 = Vec::new();
+            s1.read_to_end(&mut req1).await.unwrap();
+            assert_eq!(req1, b"ping");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            s1.write_all(b"DELAYED_OK").await.unwrap();
+            let _ = s1.shutdown().await;
+
+            // Conn 2: immediately closes without waiting for client EOF.
+            let (mut s2, _) = upstream_listener.accept().await.unwrap();
+            s2.write_all(b"FAST_CLOSE").await.unwrap();
+            let _ = s2.shutdown().await;
+            drop(s2);
+
+            // Conn 3: verifies connection permit from Conn 2 was cleanly released (max_connections = 1).
+            let (mut s3, _) = upstream_listener.accept().await.unwrap();
+            s3.write_all(b"PERMIT_FREE").await.unwrap();
+            let _ = s3.shutdown().await;
+        });
+
+        let handle = EgressProxyServer::start(EgressProxyConfig {
+            http_bind: None,
+            socks5_bind: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            max_connections: 1,
+            allow_loopback_upstream_for_tests: true,
+            ..EgressProxyConfig::default()
+        })
+        .await
+        .unwrap();
+
+        let socks_addr = handle.socks5_addr().unwrap();
+
+        // Conn 1: client sends request and shuts down write half while server sleeps.
+        let mut c1 = TcpStream::connect(socks_addr).await.unwrap();
+        socks5_handshake_domain(&mut c1, "localhost", upstream_port, 0x00).await;
+        c1.write_all(b"ping").await.unwrap();
+        c1.shutdown().await.unwrap();
+        let mut out1 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c1.read_to_end(&mut out1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out1, b"DELAYED_OK");
+        drop(c1);
+
+        // Give relay task a tiny slice to drop permit before max_connections=1 next accept.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Conn 2: keep client write-half open (`_c2` not shut down) when upstream closes immediately.
+        let mut c2 = TcpStream::connect(socks_addr).await.unwrap();
+        socks5_handshake_domain(&mut c2, "localhost", upstream_port, 0x00).await;
+        let mut out2 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c2.read_to_end(&mut out2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out2, b"FAST_CLOSE");
+        // Intentionally drop c2 only after verifying Conn 3 acquires permit while Conn 2 closed upstream.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let mut c3 = TcpStream::connect(socks_addr).await.unwrap();
+        socks5_handshake_domain(&mut c3, "localhost", upstream_port, 0x00).await;
+        let mut out3 = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), c3.read_to_end(&mut out3))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out3, b"PERMIT_FREE");
 
         handle.shutdown().await;
         upstream_task.abort();

@@ -2,7 +2,7 @@
 //! checker, plaintext secret scanner, and MCP 2025-11-25 deprecation auditor.
 
 use crate::drift::TargetHashState;
-use crate::projectors::{canonical_target_id, render_target_config};
+use crate::projectors::{canonical_target_id, target_config_rel_path};
 use crate::trust::TrustedMcpState;
 use ir_core::{IrError, IrResult};
 use ir_manifest::lockfile::Lockfile;
@@ -127,20 +127,11 @@ pub fn audit_repository(project_root: &Path) -> IrResult<DoctorReport> {
         } else {
             manifest.targets.enabled.clone()
         };
-        let use_trampoline = manifest
-            .targets
-            .secret_delivery
-            .as_deref()
-            .unwrap_or("trampoline")
-            == "trampoline";
-
         for target in &enabled {
             let Some(canonical) = canonical_target_id(target) else {
                 continue;
             };
-            if let Some((rel, _expected)) =
-                render_target_config(canonical, &manifest.mcp, use_trampoline)?
-            {
+            if let Some(rel) = target_config_rel_path(canonical) {
                 let full = project_root.join(rel);
                 if full.exists() && !state.files.contains_key(rel) {
                     drifted_set.insert(format!("{rel} (unmanaged pre-existing file)"));
