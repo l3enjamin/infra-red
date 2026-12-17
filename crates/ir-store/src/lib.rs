@@ -472,4 +472,31 @@ mod tests {
         assert!(err.to_string().contains("invalid semver"), "{err}");
         server_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn mcp_registry_source_rejects_oversized_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let oversized_len = 2 * 1024 * 1024 + 128;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let root = tempdir().unwrap();
+        let cas_root = root.path().join("cas/v1");
+        let client = McpRegistrySource::new(format!("http://{addr}"));
+        let err = client
+            .fetch_to_cas("registry:io.github.example/oversized", &cas_root)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"), "{err}");
+        server_task.await.unwrap();
+    }
 }

@@ -508,4 +508,32 @@ mod tests {
         assert!(!store_a.delete_secret("github/github_token").unwrap());
         assert!(store_a.get_secret("github/github_token").await.is_err());
     }
+
+    #[tokio::test]
+    async fn ci_env_provider_prefers_project_scoped_var_over_global_var() {
+        let key = "ci_env_test/scoped_override_token";
+        let scope = "deadbeefcafebabe";
+        let global_var = normalize_env_var_name(key);
+        let scoped_var = normalize_scoped_env_var_name(scope, key);
+
+        // SAFETY: Unique test-only env var names are not read by other tests.
+        unsafe {
+            std::env::set_var(&global_var, "global_val");
+            std::env::set_var(&scoped_var, "scoped_val");
+        }
+
+        let scoped_provider = CiEnvSecretProvider::for_project(scope);
+        let got_scoped = scoped_provider.get_secret(key).await.unwrap();
+        assert_eq!(got_scoped.as_str(), "scoped_val");
+
+        let global_provider = CiEnvSecretProvider::default();
+        let got_global = global_provider.get_secret(key).await.unwrap();
+        assert_eq!(got_global.as_str(), "global_val");
+
+        // SAFETY: Clean up test-only env vars.
+        unsafe {
+            std::env::remove_var(&scoped_var);
+            std::env::remove_var(&global_var);
+        }
+    }
 }
