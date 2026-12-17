@@ -2873,14 +2873,18 @@ dependencies = [
  "async-trait",
  "axum",
  "ir-core",
+ "ir-manifest",
  "ir-runtime",
  "ir-sandbox",
  "ir-store",
+ "reqwest",
  "rmcp",
  "schemars 1.2.3",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2916,9 +2920,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "ir-core",
+ "libc",
  "process-wrap",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2993,6 +2999,8 @@ dependencies = [
  "ir-sandbox",
  "ir-secrets",
  "ir-store",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

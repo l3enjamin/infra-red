@@ -86,13 +86,13 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ---
 
-## Phase 3: Sandboxing & Ephemeral `irx`
+## Phase 3: Sandboxing & Ephemeral `irx` (Completed)
 
-- **`IR-301` (`crates/ir-sandbox`)**: Implement `process-wrap` process-group / Job Object reaping (`SIGTERM` -> grace wait -> `SIGKILL`) with orphan-process stress tests.
-- **`IR-302` (`crates/ir-sandbox`)**: Implement Linux `bwrap`+`seccomp` (with `.git`/`.infrared` read-only re-binds and Ubuntu AppArmor userns diagnostic) and macOS `/usr/bin/sandbox-exec` SBPL generator.
-- **`IR-303` (`crates/ir-sandbox`)**: Implement Windows Restricted Token + Job Object backend (with MXC trait seam) and opt-in `--sandbox=oci` backend.
-- **`IR-304` (`crates/ir-mcp-server`)**: Wire `IrxMcpServer` (`irx_list_catalog`, `irx_run_isolated`) over `rmcp` stdio + Streamable HTTP with MCP Tasks support.
-- **`IR-305` (`crates/irx`)**: Wire `irx --agent ... --with ...` one-shot CLI and `irx serve-mcp`.
+- **`IR-301` (`crates/ir-sandbox`)**: Implemented `process-wrap` process-group / Job Object reaping (`SIGTERM` -> grace wait -> `SIGKILL`) with orphan-process and escalation tests.
+- **`IR-302` (`crates/ir-sandbox`)**: Implemented Linux `bwrap`+`seccomp` (with `.git`/`.infrared` read-only re-binds and Ubuntu AppArmor userns diagnostic) and macOS `/usr/bin/sandbox-exec` SBPL generator.
+- **`IR-303` (`crates/ir-sandbox`)**: Implemented Windows Restricted Token + Job Object backend (with `WindowsConfinementStrategy` MXC trait seam) and opt-in `--sandbox=oci` backend.
+- **`IR-304` (`crates/ir-mcp-server`)**: Implemented `IrxMcpServer` (`irx_list_catalog`, `irx_run_isolated`) over `rmcp` stdio + Streamable HTTP with SEP-2663 MCP Tasks support.
+- **`IR-305` (`crates/irx`)**: Wired `irx --agent ... --with ...` one-shot CLI and `irx serve-mcp` (`stdio` and loopback `streamable-http`).
 
 ---
 

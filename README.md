@@ -28,7 +28,7 @@ From a single declarative manifest (`infra-red.toml`) and deterministic lockfile
 | **L3** | [`crates/infra-red`](crates/infra-red) | Primary CLI binary (`ir`). |
 | **L3** | [`crates/irx`](crates/irx) | Ephemeral one-shot runner & MCP server binary (`irx`). |
 
-## Implemented CLI Commands (Phase 1A & Phase 1B)
+## Implemented CLI Commands (Phase 1A – Phase 3)
 
 - `ir init`: Initialize a new `infra-red.toml` manifest.
 - `ir migrate`: Import existing `.mcp.json`, `.codex/config.toml`, `.agents/`, `.vscode/`, and `.cursor/` configs into `infra-red.toml`, scrubbing plaintext secrets.
@@ -38,6 +38,9 @@ From a single declarative manifest (`infra-red.toml`) and deterministic lockfile
 - `ir sync [--frozen] [--dry-run] [--force] [--profile <name>]`: Reconcile all enabled targets with drift protection, CAS SHA-256 verification under `--frozen`, and plugin hook quarantine enforcement.
 - `ir doctor [--strict]`: Audit MCP token bloat, target drift, plaintext secrets, and transport deprecations.
 - `ir secret {set,list,delete}` & `ir exec-mcp <server>`: Manage project-scoped OS-keyring secrets and inject them at runtime without disk leaks.
+- `ir venv <init|status|clean>` & `ir run --agent <id> [--profile <name>] [--sandbox <backend>] -- <prompt>`: Run coding agents inside isolated `.infrared/` virtual environments and OS-native sandboxes with JSONL stream normalization.
+- `irx --agent <id> [--with <mcp:name|skill:name>] [--sandbox <backend>] [--ro|--rw] [--timeout <secs>] -- <prompt>`: Run ephemeral one-shot sandboxed agent tasks cleanly.
+- `irx serve-mcp [--transport <stdio|streamable-http>] [--bind <addr>]`: Expose `irx_list_catalog` and `irx_run_isolated` as a stateless MCP `2026-07-28` server with SEP-2663 MCP Tasks support.
 
 ## Developer Onboarding & Documentation
 
