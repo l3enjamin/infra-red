@@ -382,19 +382,29 @@ mod tests {
         assert!(args.contains(&"--network=none".to_string()));
 
         let ws_s = ws.to_string_lossy().into_owned();
+        let git_s = ws.join(".git").to_string_lossy().into_owned();
+        let ir_s = ws.join(".infrared").to_string_lossy().into_owned();
+        let secrets_dir_s = ws.join("secrets_dir").to_string_lossy().into_owned();
+        let secret_key_s = ws.join("secret.key").to_string_lossy().into_owned();
         assert!(args.contains(&format!("type=bind,src={ws_s},dst={ws_s}")));
+        assert!(args.contains(&format!("type=bind,src={git_s},dst={git_s},readonly")));
+        assert!(args.contains(&format!("type=tmpfs,dst={ir_s},readonly")));
+        assert!(args.contains(&format!("type=tmpfs,dst={secrets_dir_s},readonly")));
         assert!(args.contains(&format!(
-            "type=bind,src={ws_s}/.git,dst={ws_s}/.git,readonly"
-        )));
-        assert!(args.contains(&format!("type=tmpfs,dst={ws_s}/.infrared,readonly")));
-        assert!(args.contains(&format!("type=tmpfs,dst={ws_s}/secrets_dir,readonly")));
-        assert!(args.contains(&format!(
-            "type=bind,src=/dev/null,dst={ws_s}/secret.key,readonly"
+            "type=bind,src=/dev/null,dst={secret_key_s},readonly"
         )));
 
         // Colons in bind paths do not confuse `--mount` syntax.
-        let colon_ws = ws.join("dir:with:colons");
-        std::fs::create_dir_all(&colon_ws).unwrap();
+        // NTFS forbids `:` outside drive prefixes, so Windows tests `ws` (e.g. `C:\...`).
+        #[cfg(unix)]
+        let colon_ws = {
+            let p = ws.join("dir:with:colons");
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+        #[cfg(windows)]
+        let colon_ws = ws.to_path_buf();
+        assert!(colon_ws.to_string_lossy().contains(':'));
         let colon_spec = SpawnSpec {
             sandbox: SandboxPolicy {
                 workspace_root: colon_ws.clone(),

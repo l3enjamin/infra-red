@@ -55,34 +55,55 @@ fn escape_sbpl(input: &str) -> anyhow::Result<String> {
 /// Canonicalizes `p` (or its deepest existing ancestor + relative suffix) so symlinks such
 /// as `/tmp` -> `/private/tmp` and `/var` -> `/private/var` never diverge between SBPL rules.
 fn canonicalize_sbpl_path(p: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(p) {
-        return canon;
-    }
-    let mut suffix = Vec::new();
-    let mut cursor = p;
-    while let Some(name) = cursor.file_name() {
-        suffix.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            return p.to_path_buf();
-        };
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut out = canon_parent;
-            for part in suffix.into_iter().rev() {
-                out.push(part);
-            }
-            return out;
+    #[cfg(unix)]
+    {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            return canon;
         }
-        cursor = parent;
+        let mut suffix = Vec::new();
+        let mut cursor = p;
+        while let Some(name) = cursor.file_name() {
+            suffix.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                return p.to_path_buf();
+            };
+            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                let mut out = canon_parent;
+                for part in suffix.into_iter().rev() {
+                    out.push(part);
+                }
+                return out;
+            }
+            cursor = parent;
+        }
+        p.to_path_buf()
     }
-    p.to_path_buf()
+    #[cfg(not(unix))]
+    {
+        // On Windows, `std::fs::canonicalize("/")` resolves to `\\?\<drive>:\`, which corrupts
+        // macOS POSIX SBPL paths during cross-platform tests.
+        p.to_path_buf()
+    }
+}
+
+fn escape_canonical_path(canonical: &Path) -> anyhow::Result<String> {
+    let s = canonical.to_str().ok_or_else(|| {
+        anyhow::anyhow!("non-UTF-8 path for SBPL profile: {}", canonical.display())
+    })?;
+    #[cfg(windows)]
+    {
+        // On Windows, `Path::join` uses `\` separators even when building POSIX SBPL paths.
+        escape_sbpl(&s.replace('\\', "/"))
+    }
+    #[cfg(not(windows))]
+    {
+        escape_sbpl(s)
+    }
 }
 
 fn escape_path(p: &Path) -> anyhow::Result<String> {
     let canonical = canonicalize_sbpl_path(p);
-    let s = canonical
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path for SBPL profile: {}", p.display()))?;
-    escape_sbpl(s)
+    escape_canonical_path(&canonical)
 }
 
 /// Generates a deterministic Seatbelt SBPL profile for `spec`.
@@ -113,10 +134,7 @@ pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
     });
 
     if let Some(ws) = &canon_ws {
-        let ws_s = escape_sbpl(
-            ws.to_str()
-                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 workspace_root path"))?,
-        )?;
+        let ws_s = escape_canonical_path(ws)?;
         if ws_is_rw {
             lines.push(format!(
                 "(allow file-read* file-write* (subpath \"{ws_s}\"))"
@@ -131,7 +149,7 @@ pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
         if canon_ws.as_ref() == Some(&canon) {
             continue;
         }
-        let s = escape_path(&canon)?;
+        let s = escape_canonical_path(&canon)?;
         lines.push(format!("(allow file-read* (subpath \"{s}\"))"));
     }
 
@@ -140,7 +158,7 @@ pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
         if canon_ws.as_ref() == Some(&canon) {
             continue;
         }
-        let s = escape_path(&canon)?;
+        let s = escape_canonical_path(&canon)?;
         lines.push(format!("(allow file-read* file-write* (subpath \"{s}\"))"));
     }
 
