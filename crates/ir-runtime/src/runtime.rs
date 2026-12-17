@@ -111,7 +111,7 @@ pub(crate) fn windows_executable_candidates(bin_name: &str, pathext: Option<&str
     let raw = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD");
     let mut list = Vec::new();
     for ext in raw.split(';').filter(|e| !e.trim().is_empty()) {
-        let normalized = ext.trim().trim_start_matches('.');
+        let normalized = ext.trim().trim_start_matches('.').to_ascii_lowercase();
         if !normalized.is_empty() {
             list.push(format!("{bin_name}.{normalized}"));
         }

@@ -244,11 +244,11 @@ mod tests {
     fn windows_pathext_candidates_skip_extensionless_and_preserve_order() {
         assert_eq!(
             runtime::windows_executable_candidates("claude", Some(".COM;.EXE;.CMD")),
-            vec!["claude.COM", "claude.EXE", "claude.CMD"]
+            vec!["claude.com", "claude.exe", "claude.cmd"]
         );
         assert_eq!(
             runtime::windows_executable_candidates("codex", None),
-            vec!["codex.COM", "codex.EXE", "codex.BAT", "codex.CMD"]
+            vec!["codex.com", "codex.exe", "codex.bat", "codex.cmd"]
         );
     }
 
