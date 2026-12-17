@@ -21,6 +21,7 @@ pub use venv::{
 mod tests {
     use super::*;
     use ir_core::AgentRuntime;
+    use std::path::{Path, PathBuf};
     use tempfile::tempdir;
 
     #[test]
@@ -106,6 +107,50 @@ mod tests {
     }
 
     #[test]
+    fn discover_runtime_binary_ignores_empty_path_segments() {
+        let dir = tempdir().unwrap();
+        let env_root = ensure_project_venv(dir.path()).unwrap();
+        let path_dir = dir.path().join("system-bin");
+        std::fs::create_dir_all(&path_dir).unwrap();
+
+        #[cfg(windows)]
+        let bin_path = path_dir.join("claude.exe");
+        #[cfg(not(windows))]
+        let bin_path = path_dir.join("claude");
+        std::fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin_path, perms).unwrap();
+        }
+
+        // Leading, consecutive, and trailing separators must not resolve relative to CWD.
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let crafted_path = format!("{sep}{sep}{}{sep}", path_dir.display());
+        let found = runtime::discover_runtime_binary_with_path(
+            "claude",
+            RuntimeMode::Global,
+            &env_root,
+            Some(std::ffi::OsStr::new(&crafted_path)),
+        )
+        .unwrap();
+        assert_eq!(found, bin_path);
+
+        let empty_only = format!("{sep}{sep}");
+        assert!(
+            runtime::discover_runtime_binary_with_path(
+                "claude",
+                RuntimeMode::Global,
+                &env_root,
+                Some(std::ffi::OsStr::new(&empty_only)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn stream_json_parser_normalizes_claude_and_codex_events() {
         let input = r#"
 {"type":"system","subtype":"init","session_id":"sess-1","model":"claude-sonnet"}
@@ -179,12 +224,138 @@ mod tests {
     fn record_session_persists_metadata_in_state_sessions() {
         let dir = tempdir().unwrap();
         let env_root = ensure_project_venv(dir.path()).unwrap();
-        let path = record_session(&env_root, "claude", Some("minimal"), 12345).unwrap();
-        assert!(path.exists());
-        let raw = std::fs::read_to_string(&path).unwrap();
+        let path1 = record_session(&env_root, "claude", Some("minimal"), 12345).unwrap();
+        let path2 = record_session(&env_root, "claude", Some("minimal"), 12345).unwrap();
+        assert!(path1.exists());
+        assert!(path2.exists());
+        assert_ne!(path1, path2);
+
+        let raw = std::fs::read_to_string(&path1).unwrap();
         let parsed: SessionRecord = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed.runtime, "claude");
         assert_eq!(parsed.profile.as_deref(), Some("minimal"));
         assert_eq!(parsed.pid, 12345);
+
+        assert!(record_session(&env_root, "../escape", None, 1).is_err());
+        assert!(record_session(&env_root, "", None, 1).is_err());
+    }
+
+    #[test]
+    fn windows_pathext_candidates_skip_extensionless_and_preserve_order() {
+        assert_eq!(
+            runtime::windows_executable_candidates("claude", Some(".COM;.EXE;.CMD")),
+            vec!["claude.COM", "claude.EXE", "claude.CMD"]
+        );
+        assert_eq!(
+            runtime::windows_executable_candidates("codex", None),
+            vec!["codex.COM", "codex.EXE", "codex.BAT", "codex.CMD"]
+        );
+    }
+
+    #[test]
+    fn verbatim_prefix_stripping_preserves_unc_and_strips_drive_prefix() {
+        assert_eq!(
+            runtime::strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\repo")),
+            PathBuf::from(r"C:\repo")
+        );
+        assert_eq!(
+            runtime::strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\server\share")),
+            PathBuf::from(r"\\?\UNC\server\share")
+        );
+    }
+
+    #[test]
+    fn workspace_root_from_relative_nonexistent_infrared_is_nonempty() {
+        let ws = runtime::workspace_root_from_env(Path::new(".infrared"));
+        assert!(!ws.as_os_str().is_empty());
+        assert!(ws.is_absolute());
+    }
+
+    #[test]
+    fn headless_command_builders_pass_required_flags_and_prompt_separator() {
+        let dir = tempdir().unwrap();
+        let env_root = ensure_project_venv(dir.path()).unwrap();
+
+        let claude = ClaudeRuntime
+            .build_headless_command(Path::new("claude"), "-dangerous-prompt", &env_root)
+            .unwrap();
+        assert_eq!(
+            claude.args,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--",
+                "-dangerous-prompt"
+            ]
+        );
+
+        let codex = CodexRuntime
+            .build_headless_command(Path::new("codex"), "-dangerous-prompt", &env_root)
+            .unwrap();
+        assert_eq!(
+            codex.args,
+            vec!["exec", "--json", "--", "-dangerous-prompt"]
+        );
+
+        let agy = AgyRuntime
+            .build_headless_command(Path::new("agy"), "-dangerous-prompt", &env_root)
+            .unwrap();
+        assert_eq!(
+            agy.args,
+            vec![
+                "--prompt",
+                "--output-format",
+                "stream-json",
+                "--",
+                "-dangerous-prompt"
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_json_handles_multi_item_assistant_errors_zero_tokens_and_raw_roundtrip() {
+        let input = r#"
+{"type":"assistant","message":{"content":[{"type":"text","text":"thinking"},{"type":"tool_use","name":"read","input":{"path":"a.rs"}},{"type":"tool_use","name":"bash","input":{"cmd":"ls"}}]}}
+{"type":"turn.failed","usage":{"input_tokens":0,"output_tokens":0}}
+{"type":"error","message":"boom"}
+123
+{"kind":"already-has-kind","type":"custom"}
+"#;
+
+        let events = parse_stream_json(input);
+        assert_eq!(events.len(), 7);
+        assert_eq!(
+            events[0],
+            StreamEvent::TextDelta {
+                text: "thinking".into()
+            }
+        );
+        assert!(matches!(&events[1], StreamEvent::ToolUse { name, .. } if name == "read"));
+        assert!(matches!(&events[2], StreamEvent::ToolUse { name, .. } if name == "bash"));
+        assert_eq!(
+            events[3],
+            StreamEvent::Result {
+                is_error: true,
+                total_tokens: Some(0),
+                cost_usd: None,
+            }
+        );
+        assert_eq!(
+            events[4],
+            StreamEvent::Result {
+                is_error: true,
+                total_tokens: None,
+                cost_usd: None,
+            }
+        );
+
+        // Verify Raw variant serializes & round-trips cleanly even for scalars and objects with `"kind"`.
+        for raw_ev in [&events[5], &events[6]] {
+            let serialized = serde_json::to_string(raw_ev).unwrap();
+            let roundtripped: StreamEvent = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(&roundtripped, raw_ev);
+        }
     }
 }

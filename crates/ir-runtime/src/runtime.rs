@@ -56,6 +56,16 @@ pub fn discover_runtime_binary(
     mode: RuntimeMode,
     env_root: &Path,
 ) -> IrResult<PathBuf> {
+    let path_var = std::env::var_os("PATH");
+    discover_runtime_binary_with_path(runtime_id, mode, env_root, path_var.as_deref())
+}
+
+pub(crate) fn discover_runtime_binary_with_path(
+    runtime_id: &str,
+    mode: RuntimeMode,
+    env_root: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> IrResult<PathBuf> {
     let bin_name = runtime_binary_name(runtime_id)?;
     let venv_bin_dir = env_root.join("bin");
 
@@ -69,8 +79,8 @@ pub fn discover_runtime_binary(
             venv_bin_dir.display()
         ))),
         RuntimeMode::Global => {
-            if let Some(path_var) = std::env::var_os("PATH") {
-                for dir in std::env::split_paths(&path_var) {
+            if let Some(path_var) = path_var {
+                for dir in std::env::split_paths(path_var).filter(|d| !d.as_os_str().is_empty()) {
                     if let Some(found) = find_executable_in_dir(&dir, bin_name) {
                         return Ok(found);
                     }
@@ -96,17 +106,30 @@ fn runtime_binary_name(runtime_id: &str) -> IrResult<&'static str> {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn windows_executable_candidates(bin_name: &str, pathext: Option<&str>) -> Vec<String> {
+    let raw = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut list = Vec::new();
+    for ext in raw.split(';').filter(|e| !e.trim().is_empty()) {
+        let normalized = ext.trim().trim_start_matches('.');
+        if !normalized.is_empty() {
+            list.push(format!("{bin_name}.{normalized}"));
+        }
+    }
+    if list.is_empty() {
+        list.push(format!("{bin_name}.exe"));
+    }
+    list
+}
+
 fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let candidates: Vec<PathBuf> = {
-        let mut list = vec![dir.join(format!("{bin_name}.exe")), dir.join(bin_name)];
-        if let Ok(pathext) = std::env::var("PATHEXT") {
-            for ext in pathext.split(';').filter(|e| !e.is_empty()) {
-                let normalized = ext.trim_start_matches('.');
-                list.push(dir.join(format!("{bin_name}.{normalized}")));
-            }
-        }
-        list
+        let pathext = std::env::var("PATHEXT").ok();
+        windows_executable_candidates(bin_name, pathext.as_deref())
+            .into_iter()
+            .map(|name| dir.join(name))
+            .collect()
     };
     #[cfg(not(windows))]
     let candidates: Vec<PathBuf> = vec![dir.join(bin_name)];
@@ -132,14 +155,45 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn resolve_env_root(env_root: &Path) -> PathBuf {
-    std::fs::canonicalize(env_root).unwrap_or_else(|_| env_root.to_path_buf())
+#[cfg(any(windows, test))]
+pub(crate) fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    if let Some(s) = path.to_str()
+        && let Some(stripped) = s.strip_prefix(r"\\?\")
+        && !stripped.starts_with(r"UNC\")
+    {
+        return PathBuf::from(stripped);
+    }
+    path
 }
 
-fn workspace_root_from_env(env_root: &Path) -> PathBuf {
+fn resolve_env_root(env_root: &Path) -> PathBuf {
+    let resolved = std::fs::canonicalize(env_root).unwrap_or_else(|_| {
+        if env_root.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(env_root))
+                .unwrap_or_else(|_| env_root.to_path_buf())
+        } else {
+            env_root.to_path_buf()
+        }
+    });
+    #[cfg(windows)]
+    {
+        strip_windows_verbatim_prefix(resolved)
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+pub(crate) fn workspace_root_from_env(env_root: &Path) -> PathBuf {
     let resolved = resolve_env_root(env_root);
     if resolved.file_name().and_then(|n| n.to_str()) == Some(crate::venv::INFRARED_DIR) {
-        resolved.parent().map(Path::to_path_buf).unwrap_or(resolved)
+        resolved
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
     } else {
         resolved
     }
@@ -203,9 +257,11 @@ impl AgentRuntime for ClaudeRuntime {
             program: binary.to_path_buf(),
             args: vec![
                 "-p".to_string(),
-                prompt.to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--".to_string(),
+                prompt.to_string(),
             ],
             cwd: cwd.clone(),
             env: self.build_isolated_env(env_root, &[])?,
@@ -254,7 +310,12 @@ impl AgentRuntime for CodexRuntime {
         let cwd = workspace_root_from_env(env_root);
         Ok(SpawnSpec {
             program: binary.to_path_buf(),
-            args: vec!["exec".to_string(), "--json".to_string(), prompt.to_string()],
+            args: vec![
+                "exec".to_string(),
+                "--json".to_string(),
+                "--".to_string(),
+                prompt.to_string(),
+            ],
             cwd: cwd.clone(),
             env: self.build_isolated_env(env_root, &[])?,
             sandbox: SandboxPolicy {
@@ -303,9 +364,10 @@ impl AgentRuntime for AgyRuntime {
             program: binary.to_path_buf(),
             args: vec![
                 "--prompt".to_string(),
-                prompt.to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
+                "--".to_string(),
+                prompt.to_string(),
             ],
             cwd: cwd.clone(),
             env: self.build_isolated_env(env_root, &[])?,

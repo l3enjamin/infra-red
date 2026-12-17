@@ -9,7 +9,7 @@ use ir_core::{IrError, IrResult, SecretProvider, write_file_atomic};
 use keyring_core::CredentialStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -59,16 +59,52 @@ fn append_normalized_key(out: &mut String, key: &str) {
 
 /// Read-only secret provider backed by `IR_SECRET_<NORMALIZED_KEY>` (and optional project-scoped
 /// `IR_SECRET_<SCOPE>_<NORMALIZED_KEY>`) environment variables for CI.
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct CiEnvSecretProvider {
     project_scope: Option<String>,
+    env_overrides: Option<Arc<BTreeMap<String, String>>>,
+}
+
+impl std::fmt::Debug for CiEnvSecretProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("CiEnvSecretProvider");
+        s.field("project_scope", &self.project_scope);
+        if self.env_overrides.is_some() {
+            s.field("env_overrides", &"[REDACTED]");
+        }
+        s.finish()
+    }
 }
 
 impl CiEnvSecretProvider {
     pub fn for_project(project_scope: impl Into<String>) -> Self {
         Self {
             project_scope: Some(project_scope.into()),
+            env_overrides: None,
         }
+    }
+
+    /// Constructs a `CiEnvSecretProvider` backed by an explicit in-memory environment map
+    /// (avoiding process-wide `std::env::set_var` races in tests).
+    pub fn with_env_map(project_scope: Option<String>, env_map: BTreeMap<String, String>) -> Self {
+        Self {
+            project_scope,
+            env_overrides: Some(Arc::new(env_map)),
+        }
+    }
+
+    fn read_var(&self, name: &str) -> Option<Zeroizing<String>> {
+        if let Some(map) = &self.env_overrides {
+            return map
+                .get(name)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .map(Zeroizing::new);
+        }
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(Zeroizing::new)
     }
 }
 
@@ -81,32 +117,19 @@ impl SecretProvider for CiEnvSecretProvider {
     async fn get_secret(&self, key: &str) -> anyhow::Result<Zeroizing<String>> {
         if let Some(scope) = &self.project_scope {
             let scoped_env = normalize_scoped_env_var_name(scope, key);
-            if let Ok(val) = std::env::var(&scoped_env) {
-                let z = Zeroizing::new(val);
-                if !z.is_empty() {
-                    return Ok(z);
-                }
+            if let Some(val) = self.read_var(&scoped_env) {
+                return Ok(val);
             }
         }
         let env_name = normalize_env_var_name(key);
-        match std::env::var(&env_name) {
-            Ok(val) => {
-                let z = Zeroizing::new(val);
-                if !z.is_empty() {
-                    return Ok(z);
-                }
-                Err(IrError::SecretNotFound {
-                    key: key.to_string(),
-                    provider: self.provider_name().to_string(),
-                }
-                .into())
-            }
-            Err(_) => Err(IrError::SecretNotFound {
-                key: key.to_string(),
-                provider: self.provider_name().to_string(),
-            }
-            .into()),
+        if let Some(val) = self.read_var(&env_name) {
+            return Ok(val);
         }
+        Err(IrError::SecretNotFound {
+            key: key.to_string(),
+            provider: self.provider_name().to_string(),
+        }
+        .into())
     }
 
     async fn set_secret(&self, _key: &str, _value: &str) -> anyhow::Result<()> {
@@ -516,24 +539,22 @@ mod tests {
         let global_var = normalize_env_var_name(key);
         let scoped_var = normalize_scoped_env_var_name(scope, key);
 
-        // SAFETY: Unique test-only env var names are not read by other tests.
-        unsafe {
-            std::env::set_var(&global_var, "global_val");
-            std::env::set_var(&scoped_var, "scoped_val");
-        }
+        let env_map = BTreeMap::from([
+            (global_var, "global_val".to_string()),
+            (scoped_var, "scoped_val".to_string()),
+        ]);
 
-        let scoped_provider = CiEnvSecretProvider::for_project(scope);
+        let scoped_provider =
+            CiEnvSecretProvider::with_env_map(Some(scope.to_string()), env_map.clone());
+        let debug_str = format!("{scoped_provider:?}");
+        assert!(debug_str.contains("[REDACTED]"));
+        assert!(!debug_str.contains("scoped_val"));
+
         let got_scoped = scoped_provider.get_secret(key).await.unwrap();
         assert_eq!(got_scoped.as_str(), "scoped_val");
 
-        let global_provider = CiEnvSecretProvider::default();
+        let global_provider = CiEnvSecretProvider::with_env_map(None, env_map);
         let got_global = global_provider.get_secret(key).await.unwrap();
         assert_eq!(got_global.as_str(), "global_val");
-
-        // SAFETY: Clean up test-only env vars.
-        unsafe {
-            std::env::remove_var(&scoped_var);
-            std::env::remove_var(&global_var);
-        }
     }
 }

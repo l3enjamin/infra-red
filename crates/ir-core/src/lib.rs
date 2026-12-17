@@ -15,6 +15,7 @@ pub mod types;
 
 pub use error::{IrError, IrResult};
 pub use fs::write_file_atomic;
+pub use semver;
 pub use traits::{
     AgentRuntime, ArtifactSource, ProtocolBridge, SandboxBackend, SecretProvider, TargetAdapter,
 };

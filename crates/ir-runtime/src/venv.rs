@@ -92,6 +92,16 @@ pub fn record_session(
     profile: Option<&str>,
     pid: u32,
 ) -> IrResult<PathBuf> {
+    if runtime.is_empty()
+        || !runtime
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(IrError::Other(anyhow::anyhow!(
+            "invalid runtime identifier `{runtime}` for session filename"
+        )));
+    }
+
     let sessions_dir = env_root.join("state").join("sessions");
     std::fs::create_dir_all(&sessions_dir)?;
 
@@ -107,7 +117,9 @@ pub fn record_session(
         started_at_epoch_ms,
     };
 
-    let filename = format!("{started_at_epoch_ms}-{pid}-{runtime}.json");
+    static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let filename = format!("{started_at_epoch_ms}-{pid}-{seq}-{runtime}.json");
     let session_path = sessions_dir.join(filename);
     let json = serde_json::to_string_pretty(&record)
         .map_err(|e| IrError::Other(anyhow::anyhow!("failed to serialize session record: {e}")))?;

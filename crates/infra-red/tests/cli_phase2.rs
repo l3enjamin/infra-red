@@ -72,6 +72,11 @@ source = "registry:io.github.github/github-mcp-server@1.0.0"
 transport = "stdio"
 command = "echo"
 
+[mcp.extra]
+source = "npm:extra-mcp"
+transport = "stdio"
+command = "echo"
+
 [profiles.minimal]
 mcp = ["github"]
 skills = []
@@ -86,8 +91,12 @@ sandbox = "strict"
 name = "repo-b"
 schema_version = 1
 
+[env]
+sandbox_profile = "workspace-write"
+
 [runtimes.codex]
 mode = "venv"
+sandbox_override = "strict-codex"
 "#,
     )
     .unwrap();
@@ -98,14 +107,14 @@ mode = "venv"
     write_executable_stub(
         &repo_a.path().join(".infrared/bin/claude"),
         &format!(
-            "#!/bin/sh\nprintf 'CLAUDE_CONFIG_DIR=%s\nIR_PROFILE=%s\nIR_PROFILE_MCP=%s\nIR_SANDBOX_PROFILE=%s\nARGS=%s\n' \"$CLAUDE_CONFIG_DIR\" \"$IR_PROFILE\" \"$IR_PROFILE_MCP\" \"$IR_SANDBOX_PROFILE\" \"$*\" > \"{}\"\n",
+            "#!/bin/sh\nprintf 'CLAUDE_CONFIG_DIR=%s\nIR_PROFILE=%s\nIR_PROFILE_MCP=%s\nIR_SANDBOX_PROFILE=%s\nIR_MCP_CONFIG=%s\nARGS=%s\n' \"$CLAUDE_CONFIG_DIR\" \"$IR_PROFILE\" \"$IR_PROFILE_MCP\" \"$IR_SANDBOX_PROFILE\" \"$IR_MCP_CONFIG\" \"$*\" > \"{}\"\n",
             dump_a.display()
         ),
     );
     write_executable_stub(
         &repo_b.path().join(".infrared/bin/codex"),
         &format!(
-            "#!/bin/sh\nprintf 'CODEX_HOME=%s\nIR_RUNTIME=%s\n' \"$CODEX_HOME\" \"$IR_RUNTIME\" > \"{}\"\n",
+            "#!/bin/sh\nprintf 'CODEX_HOME=%s\nCLAUDE_CONFIG_DIR=%s\nIR_RUNTIME=%s\nIR_PROFILE=%s\nIR_SANDBOX_PROFILE=%s\n' \"$CODEX_HOME\" \"$CLAUDE_CONFIG_DIR\" \"$IR_RUNTIME\" \"$IR_PROFILE\" \"$IR_SANDBOX_PROFILE\" > \"{}\"\n",
             dump_b.display()
         ),
     );
@@ -130,7 +139,14 @@ mode = "venv"
         String::from_utf8_lossy(&run_a.stderr)
     );
 
+    // Simulate invoking repo_b from inside an active repo_a claude session with leaked env vars.
     let run_b = Command::new(ir_bin())
+        .env(
+            "CLAUDE_CONFIG_DIR",
+            repo_a.path().join(".infrared/config/claude"),
+        )
+        .env("IR_PROFILE", "minimal")
+        .env("IR_PROFILE_MCP", "github")
         .args(["--project-dir"])
         .arg(repo_b.path())
         .args(["run", "codex"])
@@ -147,11 +163,24 @@ mode = "venv"
     assert!(captured_a.contains("IR_PROFILE=minimal"));
     assert!(captured_a.contains("IR_PROFILE_MCP=github"));
     assert!(captured_a.contains("IR_SANDBOX_PROFILE=strict"));
-    assert!(captured_a.contains("ARGS=--flag val"));
+    assert!(captured_a.contains("--mcp-config"));
+    assert!(captured_a.contains("--strict-mcp-config"));
+    assert!(captured_a.contains("--flag val"));
+
+    // Scoped MCP config must contain only `github`, never `extra`.
+    let scoped_mcp_path = repo_a
+        .path()
+        .join(".infrared/config/claude/mcp-profile-minimal.json");
+    let scoped_mcp_raw = fs::read_to_string(&scoped_mcp_path).unwrap();
+    assert!(scoped_mcp_raw.contains("\"github\""));
+    assert!(!scoped_mcp_raw.contains("\"extra\""));
 
     let captured_b = fs::read_to_string(&dump_b).unwrap();
     assert!(captured_b.contains(".infrared/config/codex"));
+    assert!(captured_b.contains("CLAUDE_CONFIG_DIR=\n"));
     assert!(captured_b.contains("IR_RUNTIME=codex"));
+    assert!(captured_b.contains("IR_PROFILE=\n"));
+    assert!(captured_b.contains("IR_SANDBOX_PROFILE=strict-codex"));
     assert!(!captured_b.contains(&repo_a.path().to_string_lossy().to_string()));
 
     // Session records exist in each repo's .infrared/state/sessions.
@@ -172,4 +201,20 @@ mode = "venv"
         .output()
         .unwrap();
     assert!(!bad_profile.status.success());
+
+    // Invalid runtime/profile on a fresh repo must not create `.infrared/`.
+    let repo_c = tempdir().unwrap();
+    fs::write(
+        repo_c.path().join("infra-red.toml"),
+        "[project]\nname = \"repo-c\"\nschema_version = 1\n[profiles.broken]\nmcp = [\"missing\"]\n",
+    )
+    .unwrap();
+    let bad_ref = Command::new(ir_bin())
+        .args(["--project-dir"])
+        .arg(repo_c.path())
+        .args(["run", "claude", "--profile", "broken"])
+        .output()
+        .unwrap();
+    assert!(!bad_ref.status.success());
+    assert!(!repo_c.path().join(".infrared").exists());
 }

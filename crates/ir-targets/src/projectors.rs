@@ -128,7 +128,7 @@ pub fn resolve_adapters(enabled: &[String]) -> Vec<Arc<dyn TargetAdapter>> {
 }
 
 /// Renders the relative target MCP config path and file contents for a canonical target ID.
-pub(crate) fn render_target_config(
+pub fn render_target_config(
     canonical_target: &str,
     mcp_servers: &BTreeMap<String, McpServerSpec>,
     use_trampoline: bool,

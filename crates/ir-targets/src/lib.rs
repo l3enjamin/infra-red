@@ -17,6 +17,6 @@ pub use doctor::{DoctorReport, audit_repository};
 pub use migrate::{MigrateReport, migrate_repository};
 pub use projectors::{
     AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, ReconcileOptions,
-    VsCodeAdapter, project_manifest_to_targets, resolve_adapters,
+    VsCodeAdapter, project_manifest_to_targets, render_target_config, resolve_adapters,
 };
 pub use trust::{TrustedMcpEntry, TrustedMcpState, TrustedPluginEntry};

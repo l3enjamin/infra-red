@@ -1,6 +1,6 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ir_core::{ArtifactKind, ArtifactSource, SecretProvider, write_file_atomic};
+use ir_core::{ArtifactKind, ArtifactSource, ResolvedArtifact, SecretProvider, write_file_atomic};
 use ir_manifest::lockfile::Lockfile;
 use ir_manifest::manifest::{
     McpServerSpec, PluginSpec, ProjectManifest, SkillSpec, remove_manifest_entry,
@@ -18,12 +18,23 @@ use ir_store::{
 };
 use ir_targets::{
     ReconcileOptions, TrustedMcpState, audit_repository, migrate_repository,
-    project_manifest_to_targets,
+    project_manifest_to_targets, render_target_config,
 };
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
+
+#[derive(Debug)]
+struct ProcessExitError(i32);
+
+impl std::fmt::Display for ProcessExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "child process exited with status {}", self.0)
+    }
+}
+
+impl std::error::Error for ProcessExitError {}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -148,9 +159,34 @@ enum SecretAction {
     Delete { key: String },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> std::process::ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("Error: failed to initialize async runtime: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(async_main()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            if let Some(exit) = err.downcast_ref::<ProcessExitError>() {
+                let code = u8::try_from(exit.0).ok().filter(|&c| c != 0).unwrap_or(1);
+                return std::process::ExitCode::from(code);
+            }
+            eprintln!("Error: {err:?}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn async_main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
@@ -913,7 +949,7 @@ async fn cmd_exec_mcp(project_root: &Path, server_name: &str) -> anyhow::Result<
     let provider = DefaultSecretProvider::for_project(project_root)?;
     let status = exec_mcp_with_provider(project_root, server_name, &provider).await?;
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        return Err(ProcessExitError(status.code().unwrap_or(1)).into());
     }
     Ok(())
 }
@@ -1062,6 +1098,118 @@ fn cmd_venv(project_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn collect_active_locked_artifacts(
+    project_root: &Path,
+    scoped_mcp: &BTreeMap<String, McpServerSpec>,
+    scoped_skills: &BTreeMap<String, SkillSpec>,
+) -> anyhow::Result<Vec<ResolvedArtifact>> {
+    let lock_path = project_root.join("infra-red.lock");
+    if !lock_path.exists() {
+        return Ok(Vec::new());
+    }
+    let lock = Lockfile::from_file(&lock_path)?;
+    let cas = CasStore::default_store().ok();
+    let mut active = Vec::new();
+
+    for name in scoped_mcp.keys() {
+        let id = format!("mcp:{name}");
+        if let Some(pkg) = lock.find_package(&id) {
+            let cas_path = cas
+                .as_ref()
+                .filter(|_| pkg.integrity.starts_with("sha256:"))
+                .and_then(|c| c.object_path(&pkg.integrity).ok())
+                .unwrap_or_else(|| project_root.to_path_buf());
+            active.push(ResolvedArtifact {
+                id: pkg.id.clone(),
+                kind: ArtifactKind::McpServer,
+                version: ir_core::semver::Version::parse(&pkg.version)
+                    .unwrap_or_else(|_| ir_core::semver::Version::new(0, 0, 0)),
+                integrity_sha256: pkg.integrity.clone(),
+                cas_path,
+            });
+        }
+    }
+    for name in scoped_skills.keys() {
+        let id = format!("skill:{name}");
+        if let Some(pkg) = lock.find_package(&id) {
+            let cas_path = cas
+                .as_ref()
+                .filter(|_| pkg.integrity.starts_with("sha256:"))
+                .and_then(|c| c.object_path(&pkg.integrity).ok())
+                .unwrap_or_else(|| project_root.to_path_buf());
+            active.push(ResolvedArtifact {
+                id: pkg.id.clone(),
+                kind: ArtifactKind::Skill,
+                version: ir_core::semver::Version::parse(&pkg.version)
+                    .unwrap_or_else(|_| ir_core::semver::Version::new(0, 0, 0)),
+                integrity_sha256: pkg.integrity.clone(),
+                cas_path,
+            });
+        }
+    }
+    Ok(active)
+}
+
+fn write_scoped_runtime_config(
+    env_root: &Path,
+    runtime_id: &str,
+    profile_name: Option<&str>,
+    scoped_mcp: &BTreeMap<String, McpServerSpec>,
+    use_trampoline: bool,
+) -> anyhow::Result<Option<PathBuf>> {
+    match runtime_id {
+        "claude" => {
+            let Some(profile) = profile_name else {
+                return Ok(None);
+            };
+            let Some((_rel, rendered)) =
+                render_target_config("claude-code", scoped_mcp, use_trampoline)?
+            else {
+                return Ok(None);
+            };
+            let cfg_path = env_root.join("config").join("claude").join(format!(
+                "mcp-profile-{}.json",
+                sanitize_manifest_name(profile)
+            ));
+            write_file_atomic(&cfg_path, rendered)?;
+            Ok(Some(cfg_path))
+        }
+        "codex" => {
+            let Some((_rel, rendered)) = render_target_config("codex", scoped_mcp, use_trampoline)?
+            else {
+                return Ok(None);
+            };
+            let cfg_path = env_root.join("config").join("codex").join("config.toml");
+            let final_toml = if cfg_path.exists() {
+                let existing_raw = std::fs::read_to_string(&cfg_path)?;
+                let mut existing_doc = existing_raw.parse::<toml_edit::DocumentMut>()?;
+                let rendered_doc = rendered.parse::<toml_edit::DocumentMut>()?;
+                if let Some(servers) = rendered_doc.get("mcp_servers") {
+                    existing_doc["mcp_servers"] = servers.clone();
+                } else {
+                    existing_doc.remove("mcp_servers");
+                }
+                existing_doc.to_string()
+            } else {
+                rendered
+            };
+            write_file_atomic(&cfg_path, final_toml)?;
+            Ok(Some(cfg_path))
+        }
+        "agy" => {
+            let Some((_rel, rendered)) =
+                render_target_config("antigravity", scoped_mcp, use_trampoline)?
+            else {
+                return Ok(None);
+            };
+            let cfg_path = env_root.join("config").join("agy").join("mcp_config.json");
+            write_file_atomic(&cfg_path, rendered)?;
+            Ok(Some(cfg_path))
+        }
+        _ => Ok(None),
+    }
+}
+
 async fn cmd_run(
     project_root: &Path,
     agent: Option<&str>,
@@ -1074,13 +1222,15 @@ async fn cmd_run(
         None
     };
 
-    let runtime_id = agent
+    let raw_runtime_id = agent
         .or_else(|| {
             manifest
                 .as_ref()
                 .and_then(|m| m.env.default_runtime.as_deref())
         })
         .unwrap_or("claude");
+    let runtime = runtime_for_id(raw_runtime_id)?;
+    let runtime_id = runtime.runtime_id();
 
     let mode = manifest
         .as_ref()
@@ -1089,40 +1239,129 @@ async fn cmd_run(
         .transpose()?
         .unwrap_or(RuntimeMode::Global);
 
-    let env_root = ensure_project_venv(project_root)?;
-    let binary = discover_runtime_binary(runtime_id, mode, &env_root)?;
-    let runtime = runtime_for_id(runtime_id)?;
-    let mut env = runtime.build_isolated_env(&env_root, &[])?;
-
-    if let Some(profile_name) = profile {
-        env.insert("IR_PROFILE".to_string(), profile_name.to_string());
+    let resolved_profile = if let Some(profile_name) = profile {
         let m = manifest.as_ref().ok_or_else(|| {
             anyhow::anyhow!("infra-red.toml is required when specifying `--profile {profile_name}`")
         })?;
-        let resolved_profile =
-            m.profiles
-                .get(profile_name)
-                .ok_or_else(|| ir_core::IrError::Manifest {
+        let prof = m
+            .profiles
+            .get(profile_name)
+            .ok_or_else(|| ir_core::IrError::Manifest {
+                path: project_root.join("infra-red.toml"),
+                message: format!("unknown profile `{profile_name}`"),
+            })?;
+        for mcp_name in &prof.mcp {
+            if !m.mcp.contains_key(mcp_name) {
+                return Err(ir_core::IrError::Manifest {
                     path: project_root.join("infra-red.toml"),
-                    message: format!("unknown profile `{profile_name}`"),
-                })?;
-        env.insert("IR_PROFILE_MCP".to_string(), resolved_profile.mcp.join(","));
-        env.insert(
-            "IR_PROFILE_SKILLS".to_string(),
-            resolved_profile.skills.join(","),
-        );
-        if let Some(sb) = resolved_profile
-            .sandbox
-            .as_deref()
-            .or(m.env.sandbox_profile.as_deref())
-        {
-            env.insert("IR_SANDBOX_PROFILE".to_string(), sb.to_string());
+                    message: format!(
+                        "profile `{profile_name}` references unknown MCP server `{mcp_name}`"
+                    ),
+                }
+                .into());
+            }
         }
+        for skill_name in &prof.skills {
+            if !m.skills.contains_key(skill_name) {
+                return Err(ir_core::IrError::Manifest {
+                    path: project_root.join("infra-red.toml"),
+                    message: format!(
+                        "profile `{profile_name}` references unknown skill `{skill_name}`"
+                    ),
+                }
+                .into());
+            }
+        }
+        Some((profile_name, prof))
+    } else {
+        None
+    };
+
+    let (scoped_mcp, scoped_skills) = match &manifest {
+        Some(m) => m.filter_for_profile(profile)?,
+        None => (BTreeMap::new(), BTreeMap::new()),
+    };
+    let locked_artifacts =
+        collect_active_locked_artifacts(project_root, &scoped_mcp, &scoped_skills)?;
+
+    let env_root = ensure_project_venv(project_root)?;
+    let binary = discover_runtime_binary(runtime_id, mode, &env_root)?;
+    let mut env = runtime.build_isolated_env(&env_root, &locked_artifacts)?;
+
+    if let Some((profile_name, resolved)) = resolved_profile {
+        env.insert("IR_PROFILE".to_string(), profile_name.to_string());
+        env.insert("IR_PROFILE_MCP".to_string(), resolved.mcp.join(","));
+        env.insert("IR_PROFILE_SKILLS".to_string(), resolved.skills.join(","));
     }
 
+    if let Some(sb) = resolved_profile
+        .and_then(|(_, p)| p.sandbox.as_deref())
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.runtimes.get(runtime_id))
+                .and_then(|r| r.sandbox_override.as_deref())
+        })
+        .or_else(|| {
+            manifest
+                .as_ref()
+                .and_then(|m| m.env.sandbox_profile.as_deref())
+        })
+    {
+        env.insert("IR_SANDBOX_PROFILE".to_string(), sb.to_string());
+    }
+
+    let mut effective_args = Vec::new();
+    if let Some(m) = &manifest {
+        let use_trampoline =
+            m.targets.secret_delivery.as_deref().unwrap_or("trampoline") == "trampoline";
+        if let Some(scoped_cfg_path) = write_scoped_runtime_config(
+            &env_root,
+            runtime_id,
+            profile,
+            &scoped_mcp,
+            use_trampoline,
+        )? {
+            env.insert(
+                "IR_MCP_CONFIG".to_string(),
+                scoped_cfg_path.to_string_lossy().into_owned(),
+            );
+            if runtime_id == "claude" && profile.is_some() {
+                let has_mcp_flag = args
+                    .iter()
+                    .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config="));
+                let has_strict_flag = args.iter().any(|a| a == "--strict-mcp-config");
+                if !has_mcp_flag {
+                    effective_args.push("--mcp-config".to_string());
+                    effective_args.push(scoped_cfg_path.to_string_lossy().into_owned());
+                }
+                if !has_strict_flag {
+                    effective_args.push("--strict-mcp-config".to_string());
+                }
+            }
+        }
+    }
+    effective_args.extend(args.iter().cloned());
+
     let mut cmd = tokio::process::Command::new(&binary);
+    for var in [
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "AGY_CONFIG_DIR",
+        "AGY_HOME",
+        "IR_ENV_ROOT",
+        "IR_RUNTIME",
+        "IR_PROFILE",
+        "IR_PROFILE_MCP",
+        "IR_PROFILE_SKILLS",
+        "IR_SANDBOX_PROFILE",
+        "IR_LOCKED_ARTIFACTS",
+        "IR_MCP_CONFIG",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd.current_dir(project_root)
-        .args(args)
+        .args(&effective_args)
         .envs(&env)
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
@@ -1132,14 +1371,16 @@ async fn cmd_run(
         .spawn()
         .with_context(|| format!("failed to spawn `{}` ({})", runtime_id, binary.display()))?;
     let pid = child.id().unwrap_or(0);
-    let _ = record_session(&env_root, runtime_id, profile, pid);
+    if let Err(err) = record_session(&env_root, runtime_id, profile, pid) {
+        tracing::warn!(%err, runtime = runtime_id, pid, "failed to record session metadata");
+    }
 
     let status = child
         .wait()
         .await
         .with_context(|| format!("failed waiting on `{runtime_id}`"))?;
     if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
+        return Err(ProcessExitError(status.code().unwrap_or(1)).into());
     }
 
     Ok(())
