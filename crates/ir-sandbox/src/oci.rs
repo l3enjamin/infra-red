@@ -100,9 +100,75 @@ fn path_string(p: &Path, context: &str) -> anyhow::Result<String> {
     Ok(s.to_string())
 }
 
+fn mount_path_string(p: &Path, context: &str) -> anyhow::Result<String> {
+    let s = path_string(p, context)?;
+    if s.contains([',', '"', '\n', '\r']) {
+        anyhow::bail!(
+            "unsupported character (`,`, `\"`, newline) in OCI mount path for {context}: {s}"
+        );
+    }
+    Ok(s)
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn bind_mount_spec(src: &str, dst: &str, read_only: bool) -> String {
+    if read_only {
+        format!("type=bind,src={src},dst={dst},readonly")
+    } else {
+        format!("type=bind,src={src},dst={dst}")
+    }
+}
+
+/// Drops/removes any container whose ID was written to `--cidfile` when the invocation is
+/// cancelled, times out, or drops mid-flight so daemon-managed containers are never orphaned.
+struct OciCidCleanup {
+    runtime: PathBuf,
+    cid_path: PathBuf,
+    active: bool,
+}
+
+impl Drop for OciCidCleanup {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(cid) = std::fs::read_to_string(&self.cid_path)
+        {
+            let cid = cid.trim();
+            if !cid.is_empty() {
+                let _ = std::process::Command::new(&self.runtime)
+                    .args(["rm", "-f", cid])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+        let _ = std::fs::remove_file(&self.cid_path);
+    }
+}
+
 /// Builds container `run` arguments for `podman` / `docker` with all capabilities dropped,
-/// `--no-new-privileges`, PID limits, network policy, and `.git`/`.infrared` read-only overlays.
+/// `--no-new-privileges`, PID limits, network policy, `--mount` bind safety, `denied_paths`,
+/// and `.git`/`.infrared` read-only overlays.
 pub fn build_oci_args(image: &str, spec: &SpawnSpec) -> anyhow::Result<Vec<String>> {
+    if matches!(
+        spec.sandbox.network_mode,
+        NetworkMode::ProxyAllowlist { .. }
+    ) {
+        return Err(IrError::SandboxUnavailable {
+            backend: "oci".to_string(),
+            reason: "NetworkMode::ProxyAllowlist cannot be enforced safely under --network=host; use NetworkMode::Disabled or a container network bridge".to_string(),
+        }
+        .into());
+    }
+
     let mut args = vec![
         "run".to_string(),
         "--rm".to_string(),
@@ -112,22 +178,10 @@ pub fn build_oci_args(image: &str, spec: &SpawnSpec) -> anyhow::Result<Vec<Strin
         "--pids-limit=256".to_string(),
     ];
 
-    let mut env_map: BTreeMap<String, String> = spec.env.clone();
+    let env_map: BTreeMap<String, String> = spec.env.clone();
     match &spec.sandbox.network_mode {
         NetworkMode::Disabled => args.push("--network=none".to_string()),
-        NetworkMode::ProxyAllowlist { proxy_addr, .. } => {
-            args.push("--network=host".to_string());
-            for key in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-            ] {
-                env_map.insert(key.to_string(), proxy_addr.clone());
-            }
-        }
+        NetworkMode::ProxyAllowlist { .. } => unreachable!("handled above"),
         NetworkMode::Unrestricted => {}
     }
 
@@ -137,40 +191,92 @@ pub fn build_oci_args(image: &str, spec: &SpawnSpec) -> anyhow::Result<Vec<Strin
             .sandbox
             .read_write_paths
             .iter()
-            .any(|p| p == &spec.sandbox.workspace_root);
+            .any(|p| paths_match(p, &spec.sandbox.workspace_root));
 
     if ws_has_content {
-        let ws = path_string(&spec.sandbox.workspace_root, "workspace_root")?;
-        let mode = if ws_is_rw { "rw" } else { "ro" };
-        args.push("-v".to_string());
-        args.push(format!("{ws}:{ws}:{mode}"));
+        let ws = mount_path_string(&spec.sandbox.workspace_root, "workspace_root")?;
+        args.push("--mount".to_string());
+        args.push(bind_mount_spec(&ws, &ws, !ws_is_rw));
     }
 
     for ro in &spec.sandbox.read_only_paths {
-        if ws_has_content && ro == &spec.sandbox.workspace_root {
+        if ws_has_content && paths_match(ro, &spec.sandbox.workspace_root) {
             continue;
         }
-        let s = path_string(ro, "read_only_paths")?;
-        args.push("-v".to_string());
-        args.push(format!("{s}:{s}:ro"));
+        let s = mount_path_string(ro, "read_only_paths")?;
+        args.push("--mount".to_string());
+        args.push(bind_mount_spec(&s, &s, true));
     }
 
     for rw in &spec.sandbox.read_write_paths {
-        if ws_has_content && rw == &spec.sandbox.workspace_root {
+        if ws_has_content && paths_match(rw, &spec.sandbox.workspace_root) {
             continue;
         }
-        let s = path_string(rw, "read_write_paths")?;
-        args.push("-v".to_string());
-        args.push(format!("{s}:{s}:rw"));
+        let s = mount_path_string(rw, "read_write_paths")?;
+        args.push("--mount".to_string());
+        args.push(bind_mount_spec(&s, &s, false));
+    }
+
+    // Mount explicit host program executable read-only if outside standard container image roots.
+    if spec.program.is_absolute()
+        && let Some(prog_s) = spec.program.to_str()
+        && !prog_s.starts_with("/usr/")
+        && !prog_s.starts_with("/bin/")
+        && !prog_s.starts_with("/sbin/")
+        && !prog_s.starts_with("/lib")
+        && spec.program.exists()
+    {
+        let p = mount_path_string(&spec.program, "program")?;
+        args.push("--mount".to_string());
+        args.push(bind_mount_spec(&p, &p, true));
     }
 
     if ws_has_content {
         for protected in [".git", ".infrared"] {
             let sub = spec.sandbox.workspace_root.join(protected);
-            if sub.exists() {
-                let s = path_string(&sub, "protected workspace subpath")?;
-                args.push("-v".to_string());
-                args.push(format!("{s}:{s}:ro"));
+            match std::fs::symlink_metadata(&sub) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "protected workspace subpath `{}` must not be a symlink",
+                        sub.display()
+                    );
+                }
+                Ok(_) => {
+                    let s = mount_path_string(&sub, "protected workspace subpath")?;
+                    args.push("--mount".to_string());
+                    args.push(bind_mount_spec(&s, &s, true));
+                }
+                Err(_) if ws_is_rw => {
+                    let s = mount_path_string(&sub, "protected workspace subpath")?;
+                    args.push("--mount".to_string());
+                    args.push(format!("type=tmpfs,dst={s},readonly"));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    for denied in &spec.sandbox.denied_paths {
+        if let Ok(meta) = std::fs::symlink_metadata(denied) {
+            if meta.file_type().is_dir() {
+                let s = mount_path_string(denied, "denied_paths")?;
+                args.push("--mount".to_string());
+                args.push(format!("type=tmpfs,dst={s},readonly"));
+            } else if meta.file_type().is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(denied) {
+                    let cs = mount_path_string(&canon, "denied_paths symlink target")?;
+                    if denied.is_dir() {
+                        args.push("--mount".to_string());
+                        args.push(format!("type=tmpfs,dst={cs},readonly"));
+                    } else {
+                        args.push("--mount".to_string());
+                        args.push(bind_mount_spec("/dev/null", &cs, true));
+                    }
+                }
+            } else {
+                let s = mount_path_string(denied, "denied_paths")?;
+                args.push("--mount".to_string());
+                args.push(bind_mount_spec("/dev/null", &s, true));
             }
         }
     }
@@ -213,10 +319,30 @@ impl SandboxBackend for OciSandboxBackend {
 
     async fn execute_and_reap(&self, spec: SpawnSpec) -> anyhow::Result<ExecutionOutcome> {
         let runtime = self.resolve_runtime()?;
-        let args = build_oci_args(&self.image, &spec)?;
-        let mut cmd = Command::new(runtime);
+        let base_args = build_oci_args(&self.image, &spec)?;
+
+        // Reserve a non-existent path for `--cidfile` so timed-out/cancelled runs remove the
+        // container inside `dockerd` / `podman` instead of only killing the CLI client.
+        let cid_temp = tempfile::Builder::new().prefix("ir-oci-").tempfile()?;
+        let cid_path = cid_temp.into_temp_path().to_path_buf();
+        let _ = std::fs::remove_file(&cid_path);
+
+        let mut args = vec![base_args[0].clone()];
+        args.push(format!("--cidfile={}", path_string(&cid_path, "cidfile")?));
+        args.extend(base_args.into_iter().skip(1));
+
+        let mut cleanup = OciCidCleanup {
+            runtime: runtime.clone(),
+            cid_path,
+            active: true,
+        };
+
+        let mut cmd = Command::new(&runtime);
         cmd.args(&args);
         let reaped = spawn_and_reap_command(cmd, self.reap_config).await?;
+        if !reaped.timed_out && !reaped.cancelled {
+            cleanup.active = false;
+        }
         Ok(reaped.outcome)
     }
 }
@@ -228,11 +354,13 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn build_oci_args_hardens_capabilities_network_and_protected_mounts() {
+    fn build_oci_args_hardens_capabilities_network_mounts_and_denied_paths() {
         let dir = tempdir().unwrap();
         let ws = dir.path();
         std::fs::create_dir_all(ws.join(".git")).unwrap();
-        std::fs::create_dir_all(ws.join(".infrared")).unwrap();
+        std::fs::create_dir_all(ws.join("secrets_dir")).unwrap();
+        std::fs::write(ws.join("secret.key"), "secret").unwrap();
+        // Leave `.infrared` absent to test `--tmpfs <ws>/.infrared:ro,noexec,nosuid`.
 
         let spec = SpawnSpec {
             program: PathBuf::from("echo"),
@@ -243,7 +371,7 @@ mod tests {
                 workspace_root: ws.to_path_buf(),
                 read_only_paths: vec![],
                 read_write_paths: vec![ws.to_path_buf()],
-                denied_paths: vec![],
+                denied_paths: vec![ws.join("secrets_dir"), ws.join("secret.key")],
                 network_mode: NetworkMode::Disabled,
             },
         };
@@ -252,9 +380,42 @@ mod tests {
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--security-opt=no-new-privileges:true".to_string()));
         assert!(args.contains(&"--network=none".to_string()));
+
         let ws_s = ws.to_string_lossy().into_owned();
-        assert!(args.contains(&format!("{ws_s}:{ws_s}:rw")));
-        assert!(args.contains(&format!("{ws_s}/.git:{ws_s}/.git:ro")));
-        assert!(args.contains(&format!("{ws_s}/.infrared:{ws_s}/.infrared:ro")));
+        assert!(args.contains(&format!("type=bind,src={ws_s},dst={ws_s}")));
+        assert!(args.contains(&format!(
+            "type=bind,src={ws_s}/.git,dst={ws_s}/.git,readonly"
+        )));
+        assert!(args.contains(&format!("type=tmpfs,dst={ws_s}/.infrared,readonly")));
+        assert!(args.contains(&format!("type=tmpfs,dst={ws_s}/secrets_dir,readonly")));
+        assert!(args.contains(&format!(
+            "type=bind,src=/dev/null,dst={ws_s}/secret.key,readonly"
+        )));
+
+        // Colons in bind paths do not confuse `--mount` syntax.
+        let colon_ws = ws.join("dir:with:colons");
+        std::fs::create_dir_all(&colon_ws).unwrap();
+        let colon_spec = SpawnSpec {
+            sandbox: SandboxPolicy {
+                workspace_root: colon_ws.clone(),
+                read_write_paths: vec![colon_ws],
+                ..SandboxPolicy::default()
+            },
+            ..spec.clone()
+        };
+        assert!(build_oci_args("alpine:3.20", &colon_spec).is_ok());
+
+        // ProxyAllowlist fails closed cleanly.
+        let proxy_spec = SpawnSpec {
+            sandbox: SandboxPolicy {
+                network_mode: NetworkMode::ProxyAllowlist {
+                    domains: vec!["api.github.com".into()],
+                    proxy_addr: "http://127.0.0.1:8080".into(),
+                },
+                ..spec.sandbox
+            },
+            ..spec
+        };
+        assert!(build_oci_args("alpine:3.20", &proxy_spec).is_err());
     }
 }

@@ -14,8 +14,11 @@ pub trait WindowsConfinementStrategy: Send + Sync {
     fn prepare_command(&self, spec: &SpawnSpec) -> anyhow::Result<Command>;
 }
 
-/// Default Windows confinement strategy pairing `process-wrap` `process_wrap::tokio::JobObject`
-/// process-tree containment with restricted environment isolation.
+/// Default Windows strategy pairing `process-wrap` `process_wrap::tokio::JobObject`
+/// with mandatory Windows environment preservation.
+///
+/// Fails closed until Windows Restricted Token / ACL / network confinement is implemented
+/// or an explicit [`WindowsConfinementStrategy`] MXC seam is provided.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RestrictedTokenJobStrategy;
 
@@ -27,7 +30,11 @@ impl WindowsConfinementStrategy for RestrictedTokenJobStrategy {
     fn is_available(&self) -> anyhow::Result<()> {
         #[cfg(windows)]
         {
-            Ok(())
+            Err(IrError::SandboxUnavailable {
+                backend: "windows-job".to_string(),
+                reason: "default Windows Restricted Token / filesystem ACL / network confinement is not yet implemented; inject a custom WindowsConfinementStrategy (MXC seam) or pass --sandbox=oci".to_string(),
+            }
+            .into())
         }
         #[cfg(not(windows))]
         {
@@ -45,7 +52,21 @@ impl WindowsConfinementStrategy for RestrictedTokenJobStrategy {
         if !spec.cwd.as_os_str().is_empty() {
             cmd.current_dir(&spec.cwd);
         }
-        cmd.env_clear().envs(&spec.env);
+        cmd.env_clear();
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "PATH",
+            "TEMP",
+            "TMP",
+        ] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        cmd.envs(&spec.env);
         if let NetworkMode::ProxyAllowlist { proxy_addr, .. } = &spec.sandbox.network_mode {
             for key in [
                 "HTTP_PROXY",
@@ -180,5 +201,29 @@ mod tests {
         let outcome = backend.execute_and_reap(spec).await.unwrap();
         assert_eq!(outcome.exit_code, 0);
         assert!(outcome.stdout.contains("mxc-seam-ok"));
+    }
+
+    #[tokio::test]
+    async fn restricted_strategy_fails_closed_and_preserves_env() {
+        let backend = WindowsJobBackend::new();
+        assert!(backend.is_available().is_err());
+
+        let strategy = RestrictedTokenJobStrategy;
+        let spec = SpawnSpec {
+            program: PathBuf::from("cmd"),
+            args: vec![],
+            cwd: PathBuf::new(),
+            env: BTreeMap::from([("CUSTOM_VAR".into(), "ok".into())]),
+            sandbox: SandboxPolicy::default(),
+        };
+        let cmd = strategy.prepare_command(&spec).unwrap();
+        let std_cmd = cmd.as_std();
+        let envs: Vec<_> = std_cmd.get_envs().collect();
+        if std::env::var_os("PATH").is_some() {
+            assert!(envs.iter().any(|(k, _)| *k == std::ffi::OsStr::new("PATH")));
+        }
+        assert!(envs.iter().any(|(k, v)| {
+            *k == std::ffi::OsStr::new("CUSTOM_VAR") && *v == Some(std::ffi::OsStr::new("ok"))
+        }));
     }
 }

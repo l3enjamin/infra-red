@@ -139,6 +139,28 @@ fn irx_rejects_invalid_cli_arguments_cleanly() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("non-loopback"));
+
+    // `--ro` without `=` must not swallow `serve-mcp` subcommand
+    let ro_sub = Command::new(bin)
+        .args(["--ro", "serve-mcp", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        ro_sub.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ro_sub.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ro_sub.stdout).contains("--transport"));
+
+    // Conflicting `--project-dir` and explicit `--ro=<PATH>` fails cleanly
+    let ro_conflict = Command::new(bin)
+        .args(["--project-dir"])
+        .arg(tmp.path())
+        .args(["--ro=/other/path", "--agent", "claude", "--", "run"])
+        .output()
+        .unwrap();
+    assert!(!ro_conflict.status.success());
+    assert!(String::from_utf8_lossy(&ro_conflict.stderr).contains("cannot combine"));
 }
 
 #[test]

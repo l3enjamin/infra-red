@@ -199,8 +199,13 @@ impl IrxMcpServer {
             }
 
             let status_msg = format!("running ephemeral {} task", spec.agent);
+            let ttl_ms = req
+                .timeout_secs
+                .map(|s| s.saturating_mul(1000).saturating_add(60_000));
             let task = self.task_manager.spawn(
-                TaskOptions::default().with_status_message(status_msg),
+                TaskOptions::default()
+                    .with_status_message(status_msg)
+                    .with_ttl_ms(ttl_ms),
                 move |task_ctx| {
                     Box::pin(async move {
                         let outcome = tokio::select! {
@@ -403,7 +408,8 @@ pub fn build_streamable_http_router(server: IrxMcpServer) -> Router {
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
-            .with_json_response(true),
+            .with_json_response(true)
+            .enforce_origin_validation(),
     );
     Router::new().nest_service("/mcp", service)
 }
@@ -517,6 +523,12 @@ command = "npx"
 args = ["-y", "@modelcontextprotocol/server-github"]
 secrets = { GITHUB_TOKEN = "keyring://infra-red/github" }
 
+[mcp.filesystem]
+source = "npm:@modelcontextprotocol/server-filesystem"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+
 [mcp.context7]
 source = "registry:context7"
 transport = "streamable-http"
@@ -540,6 +552,13 @@ kind = "mcp-server"
 version = "1.0.0"
 source = "npm:@modelcontextprotocol/server-github"
 integrity = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[[package]]
+id = "mcp:filesystem"
+kind = "mcp-server"
+version = "1.0.0"
+source = "npm:@modelcontextprotocol/server-filesystem"
+integrity = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 
 [[package]]
 id = "skill:rust-audit"
@@ -571,9 +590,9 @@ integrity = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         write_sample_project(tmp.path());
 
         let full = build_catalog(tmp.path(), None).unwrap();
-        assert_eq!(full.mcp_servers.len(), 2);
+        assert_eq!(full.mcp_servers.len(), 3);
         assert_eq!(full.skills.len(), 1);
-        assert!(full.mcp_servers[0].locked || full.mcp_servers[1].locked);
+        assert!(full.mcp_servers.iter().any(|s| s.locked));
 
         let serialized = serde_json::to_string(&full).unwrap();
         assert!(!serialized.contains("SECRET_SKILL_BODY_SHOULD_NOT_LOAD_IN_CATALOG"));
@@ -596,7 +615,14 @@ integrity = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
             r#"#!/bin/sh
 set -eu
 test "$IR_EPHEMERAL" = "1"
+test "$HOME" = "$IR_EPHEMERAL_ROOT"
+test -n "$PATH"
 test -n "$IR_MCP_CONFIG"
+grep -q "filesystem" "$IR_MCP_CONFIG"
+case " $* " in
+  *" --strict-mcp-config "*) ;;
+  *) echo "missing --strict-mcp-config" >&2; exit 1 ;;
+esac
 SKILL_FILE="$IR_ENV_ROOT/config/claude/skills/rust-audit/SKILL.md"
 test -f "$SKILL_FILE"
 test ! -L "$SKILL_FILE"
@@ -607,12 +633,12 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"isolate
 
         let sandbox = Arc::new(DirectTestSandboxBackend);
         let outcome = run_ephemeral_task(
-            sandbox,
+            Arc::clone(&sandbox) as Arc<dyn SandboxBackend>,
             tmp.path(),
             EphemeralTaskSpec {
                 agent: "claude".to_string(),
                 prompt: "audit crate".to_string(),
-                with_mcp: vec!["mcp:github".to_string()],
+                with_mcp: vec!["mcp:filesystem".to_string()],
                 with_skills: vec!["skill:rust-audit".to_string()],
                 read_only: true,
                 timeout: Some(Duration::from_secs(10)),
@@ -623,7 +649,7 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"isolate
         .unwrap();
 
         assert_eq!(outcome.exit_code, 0, "stderr: {}", outcome.stderr);
-        assert_eq!(outcome.attached_mcp, vec!["github"]);
+        assert_eq!(outcome.attached_mcp, vec!["filesystem"]);
         assert_eq!(outcome.attached_skills, vec!["rust-audit"]);
         assert!(outcome.stdout.contains("isolated-ok"));
         assert!(!outcome.events.is_empty());
@@ -637,6 +663,82 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"isolate
             !Path::new(eph_line).exists(),
             "ephemeral root `{eph_line}` was left behind"
         );
+
+        // Claude with empty `with_mcp` must STILL receive `--strict-mcp-config` + empty `mcp.json`.
+        let empty_claude_script = write_executable_script(
+            tmp.path(),
+            "empty-claude.sh",
+            r#"#!/bin/sh
+set -eu
+test -f "$IR_MCP_CONFIG"
+grep -q '"mcpServers": {}' "$IR_MCP_CONFIG"
+case " $* " in
+  *" --strict-mcp-config "*) ;;
+  *) echo "missing --strict-mcp-config on empty claude" >&2; exit 1 ;;
+esac
+"#,
+        );
+        let empty_res = run_ephemeral_task(
+            Arc::clone(&sandbox) as Arc<dyn SandboxBackend>,
+            tmp.path(),
+            EphemeralTaskSpec {
+                agent: "claude".to_string(),
+                prompt: "no mcp".to_string(),
+                with_mcp: Vec::new(),
+                with_skills: Vec::new(),
+                read_only: true,
+                timeout: Some(Duration::from_secs(10)),
+                runtime_binary_override: Some(empty_claude_script),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_res.exit_code, 0, "stderr: {}", empty_res.stderr);
+
+        // Codex projects native `$CODEX_HOME/config.toml` with `[mcp_servers.<name>]`.
+        let codex_script = write_executable_script(
+            tmp.path(),
+            "mock-codex.sh",
+            r#"#!/bin/sh
+set -eu
+test -f "$CODEX_HOME/config.toml"
+grep -q '\[mcp_servers\.filesystem\]' "$CODEX_HOME/config.toml"
+"#,
+        );
+        let codex_res = run_ephemeral_task(
+            Arc::clone(&sandbox) as Arc<dyn SandboxBackend>,
+            tmp.path(),
+            EphemeralTaskSpec {
+                agent: "codex".to_string(),
+                prompt: "codex check".to_string(),
+                with_mcp: vec!["mcp:filesystem".to_string()],
+                with_skills: Vec::new(),
+                read_only: true,
+                timeout: Some(Duration::from_secs(10)),
+                runtime_binary_override: Some(codex_script),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(codex_res.exit_code, 0, "stderr: {}", codex_res.stderr);
+
+        // Secret-bearing stdio MCP server fails closed inside `NetworkMode::Disabled`.
+        let secret_err = run_ephemeral_task(
+            sandbox,
+            tmp.path(),
+            EphemeralTaskSpec {
+                agent: "claude".to_string(),
+                prompt: "blocked".to_string(),
+                with_mcp: vec!["mcp:github".to_string()],
+                with_skills: Vec::new(),
+                read_only: true,
+                timeout: Some(Duration::from_secs(10)),
+                runtime_binary_override: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(secret_err.to_string().contains("ir exec-mcp"));
     }
 
     #[cfg(unix)]
@@ -839,6 +941,29 @@ printf '{"type":"assistant","message":{"content":[{"type":"text","text":"isolate
         assert_eq!(init_resp.status(), 200);
         let init_json: serde_json::Value = init_resp.json().await.unwrap();
         assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+
+        // 4. Disallowed browser Origin header is rejected with 403 Forbidden.
+        let evil_origin_resp = client
+            .post(&endpoint)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Origin", "https://evil.example")
+            .header("MCP-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", "tools/list")
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/list",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {}
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_origin_resp.status(), 403);
 
         handle.abort();
     }

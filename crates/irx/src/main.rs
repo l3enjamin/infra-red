@@ -3,7 +3,7 @@ use ir_mcp_server::{EphemeralTaskSpec, run_ephemeral_task, serve_stdio_in, serve
 use ir_sandbox::{ReapConfig, select_backend_with_config};
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -34,7 +34,13 @@ struct Cli {
     with_artifacts: Vec<String>,
 
     /// Mount workspace read-only inside the ephemeral sandbox (default).
-    #[arg(long, num_args = 0..=1, default_missing_value = ".", value_name = "PATH")]
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = ".",
+        value_name = "PATH"
+    )]
     ro: Option<PathBuf>,
 
     /// Mount workspace read-write while keeping `.git` and `.infrared` read-only.
@@ -82,17 +88,27 @@ async fn main() -> ExitCode {
 }
 
 async fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
+    let explicit_ro_path = cli.ro.clone().filter(|p| p != Path::new("."));
+    if cli.project_dir.is_some() && explicit_ro_path.is_some() {
+        anyhow::bail!(
+            "cannot combine `--project-dir` with an explicit `--ro=<PATH>`; specify only one workspace path"
+        );
+    }
     let project_root = cli
         .project_dir
-        .or_else(|| cli.ro.clone())
+        .or(explicit_ro_path)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let timeout = cli.timeout.map(Duration::from_secs);
+    let reap_timeout = cli.timeout.map(Duration::from_secs);
     let reap_config = ReapConfig {
-        timeout,
+        timeout: reap_timeout,
         ..ReapConfig::default()
     };
     let sandbox = select_backend_with_config(&cli.sandbox, reap_config)?;
+    // Give the reaper's SIGTERM -> grace_period -> SIGKILL escalation room to complete
+    // before the outer watchdog future fires.
+    let watchdog_timeout =
+        reap_timeout.map(|dur| dur + reap_config.grace_period + Duration::from_secs(3));
 
     match cli.command {
         Some(Commands::ServeMcp { transport, bind }) => {
@@ -146,7 +162,7 @@ async fn run_cli(cli: Cli) -> anyhow::Result<ExitCode> {
                     with_mcp,
                     with_skills,
                     read_only,
-                    timeout,
+                    timeout: watchdog_timeout,
                     runtime_binary_override: None,
                 },
             )

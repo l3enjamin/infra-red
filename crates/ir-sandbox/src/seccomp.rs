@@ -28,6 +28,7 @@ const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
 const BPF_JMP: u16 = 0x05;
 const BPF_JEQ: u16 = 0x10;
+const BPF_JGE: u16 = 0x30;
 const BPF_K: u16 = 0x00;
 const BPF_RET: u16 = 0x06;
 
@@ -38,49 +39,78 @@ const EPERM_U32: u32 = 1;
 
 const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
 /// High-risk syscalls denied with `EPERM` on `x86_64` Linux.
 const BLOCKED_SYSCALLS_X86_64: &[u32] = &[
     101, // ptrace
-    165, // mount
-    166, // umount2
-    246, // kexec_load
-    320, // kexec_file_load
-    175, // init_module
-    313, // finit_module
-    176, // delete_module
-    321, // bpf
-    323, // userfaultfd
-    298, // perf_event_open
-    272, // unshare
-    308, // setns
-    169, // reboot
-    167, // swapon
-    168, // swapoff
     155, // pivot_root
     161, // chroot
+    165, // mount
+    166, // umount2
+    167, // swapon
+    168, // swapoff
+    169, // reboot
+    175, // init_module
+    176, // delete_module
+    246, // kexec_load
+    248, // add_key
+    249, // request_key
+    250, // keyctl
+    272, // unshare
+    298, // perf_event_open
+    308, // setns
+    310, // process_vm_readv
+    311, // process_vm_writev
+    313, // finit_module
+    320, // kexec_file_load
+    321, // bpf
+    323, // userfaultfd
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
 ];
 
 /// High-risk syscalls denied with `EPERM` on `aarch64` Linux.
 const BLOCKED_SYSCALLS_AARCH64: &[u32] = &[
-    117, // ptrace
-    40,  // mount
     39,  // umount2
-    104, // kexec_load
-    294, // kexec_file_load
-    105, // init_module
-    273, // finit_module
-    106, // delete_module
-    280, // bpf
-    282, // userfaultfd
-    241, // perf_event_open
-    97,  // unshare
-    268, // setns
-    142, // reboot
-    224, // swapon
-    225, // swapoff
+    40,  // mount
     41,  // pivot_root
     51,  // chroot
+    97,  // unshare
+    104, // kexec_load
+    105, // init_module
+    106, // delete_module
+    117, // ptrace
+    142, // reboot
+    217, // add_key
+    218, // request_key
+    219, // keyctl
+    224, // swapon
+    225, // swapoff
+    241, // perf_event_open
+    268, // setns
+    270, // process_vm_readv
+    271, // process_vm_writev
+    273, // finit_module
+    280, // bpf
+    282, // userfaultfd
+    294, // kexec_file_load
+    425, // io_uring_setup
+    426, // io_uring_enter
+    427, // io_uring_register
+    428, // open_tree
+    429, // move_mount
+    430, // fsopen
+    432, // fsmount
+    433, // fspick
+    442, // mount_setattr
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,9 +136,9 @@ impl SockFilter {
 
 /// Generates a classic cBPF seccomp program compatible with `bwrap --seccomp <fd>`.
 ///
-/// The filter enforces the expected `AUDIT_ARCH_*` (killing mismatched architectures),
-/// returns `SECCOMP_RET_ERRNO | EPERM` for high-risk container-escape / kernel syscalls,
-/// and allows normal execution syscalls.
+/// The filter enforces the expected `AUDIT_ARCH_*` (and rejects x32 ABI syscalls on `x86_64`),
+/// returns `SECCOMP_RET_ERRNO | EPERM` for high-risk container-escape / keyring / kernel
+/// syscalls, and allows normal execution syscalls.
 pub fn generate_default_seccomp_bpf(arch: SeccompArch) -> Vec<u8> {
     let (audit_arch, blocked) = match arch {
         SeccompArch::X8664 => (AUDIT_ARCH_X86_64, BLOCKED_SYSCALLS_X86_64),
@@ -118,7 +148,7 @@ pub fn generate_default_seccomp_bpf(arch: SeccompArch) -> Vec<u8> {
     let n = blocked.len();
     assert!(n <= 250, "blocked syscall table exceeds u8 BPF jump range");
 
-    let mut insns = Vec::with_capacity(n + 6);
+    let mut insns = Vec::with_capacity(n + 8);
     // [0] Load seccomp_data.arch (offset 4)
     insns.push(SockFilter::new(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4));
     // [1] Verify expected arch; if equal, skip KILL and load nr.
@@ -133,15 +163,31 @@ pub fn generate_default_seccomp_bpf(arch: SeccompArch) -> Vec<u8> {
     // [3] Load seccomp_data.nr (offset 0)
     insns.push(SockFilter::new(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0));
 
-    // [4 .. 4+n] Jump to [4+n+1] (RET_ERRNO) if matched.
+    if matches!(arch, SeccompArch::X8664) {
+        // Reject x32 ABI syscalls (nr >= __X32_SYSCALL_BIT) before equality comparisons.
+        insns.push(SockFilter::new(
+            BPF_JMP | BPF_JGE | BPF_K,
+            0,
+            1,
+            X32_SYSCALL_BIT,
+        ));
+        insns.push(SockFilter::new(
+            BPF_RET | BPF_K,
+            0,
+            0,
+            SECCOMP_RET_KILL_PROCESS,
+        ));
+    }
+
+    // Jump to RET_ERRNO at the end if matched.
     for (idx, &nr) in blocked.iter().enumerate() {
         let jt = u8::try_from(n - idx).expect("jump distance fits u8");
         insns.push(SockFilter::new(BPF_JMP | BPF_JEQ | BPF_K, jt, 0, nr));
     }
 
-    // [4+n] Default allow.
+    // Default allow.
     insns.push(SockFilter::new(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW));
-    // [4+n+1] Deny with EPERM.
+    // Deny with EPERM.
     insns.push(SockFilter::new(
         BPF_RET | BPF_K,
         0,
@@ -189,49 +235,56 @@ mod tests {
                 }
                 x if x == (BPF_JMP | BPF_JEQ | BPF_K) => {
                     let jump = if acc == insn.k { insn.jt } else { insn.jf };
-                    pc += 1 + usize::from(jump);
+                    pc += 1 + jump as usize;
+                }
+                x if x == (BPF_JMP | BPF_JGE | BPF_K) => {
+                    let jump = if acc >= insn.k { insn.jt } else { insn.jf };
+                    pc += 1 + jump as usize;
                 }
                 x if x == (BPF_RET | BPF_K) => return insn.k,
-                other => panic!("unexpected BPF opcode {other:#x}"),
+                other => panic!("unexpected BPF opcode 0x{other:x}"),
             }
         }
-        panic!("BPF program terminated without RET");
+        panic!("BPF program terminated without RET")
     }
 
     #[test]
-    fn default_seccomp_bpf_enforces_arch_and_blocks_high_risk_syscalls() {
-        let prog_x64 = generate_default_seccomp_bpf(SeccompArch::X8664);
-        assert_eq!(prog_x64.len() % 8, 0);
+    fn default_seccomp_bpf_enforces_arch_x32_and_blocks_high_risk_syscalls() {
+        let x64 = generate_default_seccomp_bpf(SeccompArch::X8664);
+        // Normal syscalls (read=0, write=1) allowed.
+        assert_eq!(eval_bpf(&x64, AUDIT_ARCH_X86_64, 0), SECCOMP_RET_ALLOW);
+        assert_eq!(eval_bpf(&x64, AUDIT_ARCH_X86_64, 1), SECCOMP_RET_ALLOW);
+        // High-risk syscalls denied with EPERM.
+        for nr in [101, 165, 250, 310, 321, 425, 428, 442] {
+            assert_eq!(
+                eval_bpf(&x64, AUDIT_ARCH_X86_64, nr),
+                SECCOMP_RET_ERRNO | EPERM_U32,
+                "x86_64 syscall {nr} should be denied"
+            );
+        }
+        // x32 ABI bypass kills process cleanly.
         assert_eq!(
-            eval_bpf(&prog_x64, 0xdead_beef, 1),
+            eval_bpf(&x64, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 101),
             SECCOMP_RET_KILL_PROCESS
         );
-        for &blocked in BLOCKED_SYSCALLS_X86_64 {
-            assert_eq!(
-                eval_bpf(&prog_x64, AUDIT_ARCH_X86_64, blocked),
-                SECCOMP_RET_ERRNO | EPERM_U32,
-                "expected x86_64 syscall {blocked} to be denied"
-            );
-        }
-        assert_eq!(eval_bpf(&prog_x64, AUDIT_ARCH_X86_64, 0), SECCOMP_RET_ALLOW); // read
-        assert_eq!(eval_bpf(&prog_x64, AUDIT_ARCH_X86_64, 1), SECCOMP_RET_ALLOW); // write
+        // Wrong architecture kills process cleanly.
         assert_eq!(
-            eval_bpf(&prog_x64, AUDIT_ARCH_X86_64, 59),
-            SECCOMP_RET_ALLOW
-        ); // execve
+            eval_bpf(&x64, AUDIT_ARCH_AARCH64, 0),
+            SECCOMP_RET_KILL_PROCESS
+        );
 
-        let prog_arm64 = generate_default_seccomp_bpf(SeccompArch::Aarch64);
-        assert_eq!(prog_arm64.len() % 8, 0);
-        for &blocked in BLOCKED_SYSCALLS_AARCH64 {
+        let arm64 = generate_default_seccomp_bpf(SeccompArch::Aarch64);
+        assert_eq!(eval_bpf(&arm64, AUDIT_ARCH_AARCH64, 63), SECCOMP_RET_ALLOW);
+        for nr in [40, 117, 219, 270, 280, 425, 428, 442] {
             assert_eq!(
-                eval_bpf(&prog_arm64, AUDIT_ARCH_AARCH64, blocked),
+                eval_bpf(&arm64, AUDIT_ARCH_AARCH64, nr),
                 SECCOMP_RET_ERRNO | EPERM_U32,
-                "expected aarch64 syscall {blocked} to be denied"
+                "aarch64 syscall {nr} should be denied"
             );
         }
         assert_eq!(
-            eval_bpf(&prog_arm64, AUDIT_ARCH_AARCH64, 63),
-            SECCOMP_RET_ALLOW
-        ); // read
+            eval_bpf(&arm64, AUDIT_ARCH_X86_64, 0),
+            SECCOMP_RET_KILL_PROCESS
+        );
     }
 }

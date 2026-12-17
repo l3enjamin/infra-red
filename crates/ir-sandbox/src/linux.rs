@@ -61,6 +61,19 @@ fn path_str<'a>(p: &'a Path, context: &str) -> anyhow::Result<&'a str> {
     Ok(s)
 }
 
+struct CreatedDirCleanup {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for CreatedDirCleanup {
+    fn drop(&mut self) {
+        for p in self.paths.iter().rev() {
+            // Only removes empty directories created as bwrap mountpoints.
+            let _ = std::fs::remove_dir(p);
+        }
+    }
+}
+
 fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -73,10 +86,20 @@ fn paths_match(a: &Path, b: &Path) -> bool {
 
 /// Constructs the deterministic `bwrap` CLI argument vector for `spec`.
 ///
-/// Crucially, `.git` and `.infrared` are re-bound read-only (`--ro-bind-try`) AFTER
-/// workspace and explicit read-write binds so sandboxed processes can never tamper
-/// with repository history, hooks, or `.infrared/` runtime policies.
+/// Protected `.git` and `.infrared` directories are overlaid read-only (or masked
+/// read-only via `--tmpfs` + `--remount-ro` if absent) AFTER workspace and explicit RW binds.
 pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Result<Vec<String>> {
+    if matches!(
+        spec.sandbox.network_mode,
+        NetworkMode::ProxyAllowlist { .. }
+    ) {
+        return Err(IrError::SandboxUnavailable {
+            backend: "bubblewrap".to_string(),
+            reason: "NetworkMode::ProxyAllowlist cannot be enforced cleanly inside --unshare-net without a namespace proxy bridge; use NetworkMode::Disabled or host proxy bridge".to_string(),
+        }
+        .into());
+    }
+
     let mut args = vec![
         "--die-with-parent".to_string(),
         "--new-session".to_string(),
@@ -145,7 +168,7 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
         args.push(s.to_string());
     }
 
-    // Bind explicit program executable if it lives outside standard system roots.
+    // Bind explicit program (and safe parent prefix such as nvm/pyenv/venv root) if outside system roots.
     if spec.program.is_absolute()
         && let Some(prog_s) = spec.program.to_str()
         && !prog_s.starts_with("/usr/")
@@ -154,31 +177,89 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
         && !prog_s.starts_with("/lib")
     {
         validate_no_nul(prog_s, "program")?;
-        args.push("--ro-bind-try".to_string());
-        args.push(prog_s.to_string());
-        args.push(prog_s.to_string());
+        let mut bound_prefix = false;
+        if let Some(parent) = spec.program.parent() {
+            let bind_dir = if parent.file_name().and_then(|n| n.to_str()) == Some("bin")
+                && let Some(grand) = parent.parent()
+                && !is_broad_host_root(grand)
+            {
+                Some(grand)
+            } else if !is_broad_host_root(parent) {
+                Some(parent)
+            } else {
+                None
+            };
+            if let Some(dir) = bind_dir {
+                let ds = path_str(dir, "program prefix")?;
+                args.push("--ro-bind-try".to_string());
+                args.push(ds.to_string());
+                args.push(ds.to_string());
+                bound_prefix = true;
+            }
+        }
+        if !bound_prefix {
+            args.push("--ro-bind-try".to_string());
+            args.push(prog_s.to_string());
+            args.push(prog_s.to_string());
+        }
     }
 
-    // Mandatory read-only re-binds AFTER workspace/RW mounts.
+    // Mandatory read-only overlays AFTER workspace and RW binds.
     if ws_has_content {
         for protected in [".git", ".infrared"] {
             let sub = spec.sandbox.workspace_root.join(protected);
             let s = path_str(&sub, "protected workspace subpath")?;
-            args.push("--ro-bind-try".to_string());
-            args.push(s.to_string());
-            args.push(s.to_string());
+            match std::fs::symlink_metadata(&sub) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    anyhow::bail!(
+                        "protected workspace subpath `{}` must not be a symlink",
+                        sub.display()
+                    );
+                }
+                Ok(_) => {
+                    args.push("--ro-bind".to_string());
+                    args.push(s.to_string());
+                    args.push(s.to_string());
+                }
+                Err(_) if ws_is_rw => {
+                    // Mask absent `.git`/`.infrared` on writable workspaces as empty read-only tmpfs.
+                    args.push("--perms".to_string());
+                    args.push("0555".to_string());
+                    args.push("--tmpfs".to_string());
+                    args.push(s.to_string());
+                    args.push("--remount-ro".to_string());
+                    args.push(s.to_string());
+                }
+                Err(_) => {
+                    // Read-only workspace cannot create new subdirectories on host anyway.
+                }
+            }
         }
     }
 
     for denied in &spec.sandbox.denied_paths {
         let s = path_str(denied, "denied_paths")?;
-        if denied.is_dir() {
-            args.push("--tmpfs".to_string());
-            args.push(s.to_string());
-        } else if denied.exists() {
-            args.push("--ro-bind".to_string());
-            args.push("/dev/null".to_string());
-            args.push(s.to_string());
+        if let Ok(meta) = std::fs::symlink_metadata(denied) {
+            if meta.file_type().is_dir() {
+                args.push("--tmpfs".to_string());
+                args.push(s.to_string());
+            } else if meta.file_type().is_symlink() {
+                if let Ok(canon) = std::fs::canonicalize(denied) {
+                    let cs = path_str(&canon, "denied_paths symlink target")?;
+                    if denied.is_dir() {
+                        args.push("--tmpfs".to_string());
+                        args.push(cs.to_string());
+                    } else {
+                        args.push("--ro-bind".to_string());
+                        args.push("/dev/null".to_string());
+                        args.push(cs.to_string());
+                    }
+                }
+            } else {
+                args.push("--ro-bind".to_string());
+                args.push("/dev/null".to_string());
+                args.push(s.to_string());
+            }
         }
     }
 
@@ -187,23 +268,13 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
     env_map
         .entry("PATH".to_string())
         .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".to_string());
-    if !spec.cwd.as_os_str().is_empty() {
-        env_map
-            .entry("HOME".to_string())
-            .or_insert_with(|| spec.cwd.to_string_lossy().into_owned());
-    }
-    if let NetworkMode::ProxyAllowlist { proxy_addr, .. } = &spec.sandbox.network_mode {
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            env_map.insert(key.to_string(), proxy_addr.clone());
-        }
-    }
+    let writable_home = spec
+        .sandbox
+        .read_write_paths
+        .first()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/tmp".to_string());
+    env_map.entry("HOME".to_string()).or_insert(writable_home);
 
     for (k, v) in &env_map {
         validate_no_nul(k, "env key")?;
@@ -232,6 +303,13 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
     }
 
     Ok(args)
+}
+
+fn is_broad_host_root(p: &Path) -> bool {
+    matches!(
+        p.to_str(),
+        Some("/" | "/tmp" | "/var" | "/home" | "/Users" | "/opt" | "/usr")
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -332,6 +410,27 @@ impl SandboxBackend for BubblewrapBackend {
                 reason: "`bwrap` binary not found on PATH".to_string(),
             })?;
 
+            // Track absent `.git`/`.infrared` on writable workspaces so any empty mountpoint
+            // created by `bwrap --tmpfs` is removed cleanly after the sandbox exits.
+            let mut created_dirs = Vec::new();
+            let ws_is_rw = !spec.sandbox.workspace_root.as_os_str().is_empty()
+                && spec
+                    .sandbox
+                    .read_write_paths
+                    .iter()
+                    .any(|p| paths_match(p, &spec.sandbox.workspace_root));
+            if ws_is_rw {
+                for protected in [".git", ".infrared"] {
+                    let sub = spec.sandbox.workspace_root.join(protected);
+                    if std::fs::symlink_metadata(&sub).is_err() {
+                        created_dirs.push(sub);
+                    }
+                }
+            }
+            let _mountpoint_cleanup = CreatedDirCleanup {
+                paths: created_dirs,
+            };
+
             let mut guards: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
             let mut seccomp_raw_fd: Option<i32> = None;
 
@@ -382,6 +481,9 @@ mod tests {
     fn build_bwrap_args_places_ro_git_and_infrared_after_rw_workspace_bind() {
         let dir = tempdir().unwrap();
         let ws = dir.path();
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        // Leave `.infrared` absent to test `--perms 0555 --tmpfs ... --remount-ro ...`.
+
         let spec = SpawnSpec {
             program: PathBuf::from("/bin/sh"),
             args: vec!["-c".into(), "true".into()],
@@ -410,15 +512,48 @@ mod tests {
             .expect("workspace RW bind present");
         let git_pos = args
             .windows(3)
-            .position(|w| w == ["--ro-bind-try", &git_s, &git_s])
+            .position(|w| w == ["--ro-bind", &git_s, &git_s])
             .expect(".git RO re-bind present");
         let ir_pos = args
-            .windows(3)
-            .position(|w| w == ["--ro-bind-try", &ir_s, &ir_s])
-            .expect(".infrared RO re-bind present");
+            .windows(4)
+            .position(|w| w == ["--tmpfs", &ir_s, "--remount-ro", &ir_s])
+            .expect("missing .infrared masked read-only");
 
         assert!(git_pos > rw_pos);
         assert!(ir_pos > rw_pos);
+    }
+
+    #[test]
+    fn build_bwrap_args_fails_closed_on_proxy_allowlist_and_ro_home() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        let spec = SpawnSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![],
+            cwd: ws.to_path_buf(),
+            env: BTreeMap::new(),
+            sandbox: SandboxPolicy {
+                workspace_root: ws.to_path_buf(),
+                read_only_paths: vec![ws.to_path_buf()],
+                read_write_paths: vec![],
+                denied_paths: vec![],
+                network_mode: NetworkMode::Disabled,
+            },
+        };
+        let args = build_bwrap_args(&spec, None).unwrap();
+        assert!(args.windows(2).any(|w| w == ["HOME", "/tmp"]));
+
+        let proxy_spec = SpawnSpec {
+            sandbox: SandboxPolicy {
+                network_mode: NetworkMode::ProxyAllowlist {
+                    domains: vec!["api.github.com".into()],
+                    proxy_addr: "http://127.0.0.1:8080".into(),
+                },
+                ..spec.sandbox
+            },
+            ..spec
+        };
+        assert!(build_bwrap_args(&proxy_spec, None).is_err());
     }
 
     #[cfg(target_os = "linux")]
@@ -432,15 +567,19 @@ mod tests {
         let dir = tempdir().unwrap();
         let ws = dir.path();
         std::fs::create_dir_all(ws.join(".git")).unwrap();
-        std::fs::create_dir_all(ws.join(".infrared")).unwrap();
         std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(ws.join(".infrared/env.toml"), "schema_version = 1\n").unwrap();
+        // Intentionally leave `.infrared` absent on host to verify RO mask & post-run cleanup.
+
+        let secret_link = ws.join("secret_link");
+        let secret_target = ws.join("real_secret.txt");
+        std::fs::write(&secret_target, "top-secret\n").unwrap();
+        std::os::unix::fs::symlink(&secret_target, &secret_link).unwrap();
 
         let spec = SpawnSpec {
             program: PathBuf::from("/bin/sh"),
             args: vec![
                 "-c".into(),
-                "echo ok > allowed.txt; (echo pwn > .git/HEAD 2>/dev/null && echo GIT_WRITABLE || echo GIT_RO); (echo pwn > .infrared/env.toml 2>/dev/null && echo IR_WRITABLE || echo IR_RO)".into(),
+                "echo ok > allowed.txt; (echo pwn > .git/HEAD 2>/dev/null && echo GIT_WRITABLE || echo GIT_RO); (mkdir -p .infrared/bin 2>/dev/null && echo IR_WRITABLE || echo IR_RO); cat secret_link 2>/dev/null || true".into(),
             ],
             cwd: ws.to_path_buf(),
             env: BTreeMap::new(),
@@ -448,7 +587,7 @@ mod tests {
                 workspace_root: ws.to_path_buf(),
                 read_only_paths: vec![],
                 read_write_paths: vec![ws.to_path_buf()],
-                denied_paths: vec![],
+                denied_paths: vec![secret_link],
                 network_mode: NetworkMode::Disabled,
             },
         };
@@ -457,6 +596,11 @@ mod tests {
         assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
         assert!(out.stdout.contains("GIT_RO"), "stdout: {}", out.stdout);
         assert!(out.stdout.contains("IR_RO"), "stdout: {}", out.stdout);
+        assert!(!out.stdout.contains("top-secret"));
+        assert!(
+            !ws.join(".infrared").exists(),
+            "host .infrared mountpoint leaked"
+        );
         assert_eq!(
             std::fs::read_to_string(ws.join("allowed.txt"))
                 .unwrap()

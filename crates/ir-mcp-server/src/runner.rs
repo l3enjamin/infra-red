@@ -14,6 +14,7 @@ use ir_store::{CasStore, LinkStrategy, materialize_tree};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,6 +43,56 @@ pub struct EphemeralTaskResult {
     pub events: Vec<StreamEvent>,
     pub attached_mcp: Vec<String>,
     pub attached_skills: Vec<String>,
+}
+
+/// Ensures read-only CAS hardlink attributes are cleared before directory removal so
+/// temporary ephemeral environments clean up cleanly on Windows as well as Unix, even on
+/// cancellation, panic, or timeout.
+struct EphemeralDirCleanup(Option<tempfile::TempDir>);
+
+impl EphemeralDirCleanup {
+    fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .expect("ephemeral directory still active")
+            .path()
+    }
+
+    fn close(mut self) -> anyhow::Result<()> {
+        if let Some(dir) = self.0.take() {
+            clear_readonly_recursive(dir.path());
+            dir.close()
+                .context("failed to clean up ephemeral sandbox environment")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for EphemeralDirCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            clear_readonly_recursive(dir.path());
+            let _ = dir.close();
+        }
+    }
+}
+
+fn clear_readonly_recursive(root: &Path) {
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(root, perms);
+        }
+        if meta.file_type().is_dir()
+            && let Ok(entries) = std::fs::read_dir(root)
+        {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
 }
 
 /// Executes an ephemeral, sandboxed one-shot agent run inside a fresh temporary environment.
@@ -92,6 +143,11 @@ pub async fn run_ephemeral_task(
                 path: canonical_project.join("infra-red.toml"),
                 message: format!("unknown MCP server `{clean}` requested via `with_mcp`"),
             })?;
+            if !server.secrets.is_empty() && server.transport == "stdio" {
+                anyhow::bail!(
+                    "MCP server `{clean}` requires host keyring secrets via `ir exec-mcp`, which cannot be resolved inside a `NetworkMode::Disabled` ephemeral sandbox"
+                );
+            }
             if seen_mcp.insert(clean.to_string()) {
                 attached_mcp.push(clean.to_string());
                 selected_mcp.insert(clean.to_string(), server.clone());
@@ -131,10 +187,12 @@ pub async fn run_ephemeral_task(
     };
     let cas = CasStore::default_store().ok();
 
-    let ephemeral_dir = tempfile::Builder::new()
-        .prefix("irx-ephemeral-")
-        .tempdir()
-        .context("failed to create ephemeral sandbox environment directory")?;
+    let ephemeral_dir = EphemeralDirCleanup(Some(
+        tempfile::Builder::new()
+            .prefix("irx-ephemeral-")
+            .tempdir()
+            .context("failed to create ephemeral sandbox environment directory")?,
+    ));
     let ephemeral_root = std::fs::canonicalize(ephemeral_dir.path())
         .unwrap_or_else(|_| ephemeral_dir.path().to_path_buf());
     let env_root = ensure_project_venv(&ephemeral_root)?;
@@ -165,15 +223,9 @@ pub async fn run_ephemeral_task(
         }
     }
 
-    let scoped_cfg_path = if !selected_mcp.is_empty() {
-        Some(write_ephemeral_mcp_config(
-            &env_root,
-            runtime_id,
-            &selected_mcp,
-        )?)
-    } else {
-        None
-    };
+    // Project runtime-native MCP configuration cleanly (including empty config for claude
+    // so `--strict-mcp-config` always overrides any host `.mcp.json`).
+    let scoped_cfg_path = write_ephemeral_mcp_config(&env_root, runtime_id, &selected_mcp)?;
 
     let locked_artifacts = collect_locked_artifacts(
         &canonical_project,
@@ -195,13 +247,17 @@ pub async fn run_ephemeral_task(
         None => discover_runtime_binary(runtime_id, mode, &env_root)?,
     };
 
-    let mut spawn_spec = runtime.build_headless_command(&binary, &spec.prompt, &env_root)?;
+    let spawn_spec_base = runtime.build_headless_command(&binary, &spec.prompt, &env_root)?;
     let mut env = runtime.build_isolated_env(&env_root, &locked_artifacts)?;
     env.insert("IR_EPHEMERAL".to_string(), "1".to_string());
-    env.insert(
-        "IR_EPHEMERAL_ROOT".to_string(),
-        ephemeral_root.to_string_lossy().into_owned(),
-    );
+    let eph_str = ephemeral_root.to_string_lossy().into_owned();
+    env.insert("IR_EPHEMERAL_ROOT".to_string(), eph_str.clone());
+    env.insert("HOME".to_string(), eph_str.clone());
+    env.insert("TMPDIR".to_string(), eph_str.clone());
+    env.insert("TEMP".to_string(), eph_str.clone());
+    env.insert("TMP".to_string(), eph_str);
+    env.insert("PATH".to_string(), build_sandbox_path(&env_root, &binary));
+
     if !attached_mcp.is_empty() {
         env.insert("IR_WITH_MCP".to_string(), attached_mcp.join(","));
     }
@@ -221,7 +277,7 @@ pub async fn run_ephemeral_task(
             effective_args.push("--strict-mcp-config".to_string());
         }
     }
-    effective_args.extend(spawn_spec.args);
+    effective_args.extend(spawn_spec_base.args);
 
     let mut read_only_paths = Vec::new();
     let mut read_write_paths = vec![ephemeral_root.clone()];
@@ -231,8 +287,8 @@ pub async fn run_ephemeral_task(
         read_write_paths.push(canonical_project.clone());
     }
 
-    spawn_spec = SpawnSpec {
-        program: spawn_spec.program,
+    let spawn_spec = SpawnSpec {
+        program: spawn_spec_base.program,
         args: effective_args,
         cwd: canonical_project.clone(),
         env,
@@ -253,10 +309,7 @@ pub async fn run_ephemeral_task(
         None => exec_future.await?,
     };
 
-    // Explicitly close and remove the ephemeral directory before returning.
-    ephemeral_dir
-        .close()
-        .context("failed to clean up ephemeral sandbox environment")?;
+    ephemeral_dir.close()?;
 
     let events = parse_stream_json(&outcome.stdout);
     Ok(EphemeralTaskResult {
@@ -270,6 +323,31 @@ pub async fn run_ephemeral_task(
         attached_mcp,
         attached_skills,
     })
+}
+
+fn build_sandbox_path(env_root: &Path, binary: &Path) -> String {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let venv_bin = env_root.join("bin");
+    if venv_bin.is_dir() {
+        entries.push(venv_bin);
+    }
+    if let Some(parent) = binary.parent()
+        && !parent.as_os_str().is_empty()
+        && !entries.contains(&parent.to_path_buf())
+    {
+        entries.push(parent.to_path_buf());
+    }
+    if let Some(host_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&host_path).filter(|p| !p.as_os_str().is_empty()) {
+            if !entries.contains(&dir) {
+                entries.push(dir);
+            }
+        }
+    }
+    std::env::join_paths(entries)
+        .unwrap_or_else(|_| OsString::from("/usr/local/bin:/usr/bin:/bin"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn resolve_skill_source_dir(
@@ -303,15 +381,14 @@ fn resolve_skill_source_dir(
         return Ok(Some(canonical_src));
     }
 
-    if let (Some(lock), Some(cas_store)) = (lockfile, cas) {
-        let pkg_id = format!("skill:{skill_name}");
-        if let Some(pkg) = lock.find_package(&pkg_id)
+    if let (Some(lock), Some(store)) = (lockfile, cas) {
+        let id = format!("skill:{skill_name}");
+        if let Some(pkg) = lock.find_package(&id)
             && pkg.integrity.starts_with("sha256:")
-            && let Ok(obj_path) = cas_store.object_path(&pkg.integrity)
-            && obj_path.exists()
+            && let Ok(cas_path) = store.object_path(&pkg.integrity)
+            && cas_path.exists()
         {
-            CasStore::verify_integrity(&obj_path, &pkg.integrity)?;
-            return Ok(Some(obj_path));
+            return Ok(Some(cas_path));
         }
     }
 
@@ -378,10 +455,47 @@ fn write_ephemeral_mcp_config(
     env_root: &Path,
     runtime_id: &str,
     servers: &BTreeMap<String, McpServerSpec>,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
     let cfg_dir = env_root.join("config").join(runtime_id);
     std::fs::create_dir_all(&cfg_dir)?;
 
+    match runtime_id {
+        "codex" => {
+            let path = cfg_dir.join("config.toml");
+            let rendered = render_ephemeral_codex_toml(servers)?;
+            ir_core::write_file_atomic(&path, rendered)?;
+            Ok(Some(path))
+        }
+        "agy" => {
+            if servers.is_empty() {
+                return Ok(None);
+            }
+            let path = cfg_dir.join("mcp_config.json");
+            let rendered = render_ephemeral_json_mcp(servers)?;
+            ir_core::write_file_atomic(&path, rendered)?;
+            Ok(Some(path))
+        }
+        "claude" => {
+            // Always emit a config file (even when empty) so `--strict-mcp-config` prevents
+            // falling back to the repository's `.mcp.json`.
+            let path = cfg_dir.join("mcp.json");
+            let rendered = render_ephemeral_json_mcp(servers)?;
+            ir_core::write_file_atomic(&path, rendered)?;
+            Ok(Some(path))
+        }
+        _ => {
+            if servers.is_empty() {
+                return Ok(None);
+            }
+            let path = cfg_dir.join("mcp.json");
+            let rendered = render_ephemeral_json_mcp(servers)?;
+            ir_core::write_file_atomic(&path, rendered)?;
+            Ok(Some(path))
+        }
+    }
+}
+
+fn render_ephemeral_json_mcp(servers: &BTreeMap<String, McpServerSpec>) -> anyhow::Result<String> {
     let mut map = Map::new();
     for (name, spec) in servers {
         let entry = if spec.transport == "streamable-http" || spec.transport == "http" {
@@ -394,11 +508,6 @@ fn write_ephemeral_mcp_config(
                 obj.insert("headers".to_string(), json!(spec.headers));
             }
             Value::Object(obj)
-        } else if !spec.secrets.is_empty() {
-            json!({
-                "command": "ir",
-                "args": ["exec-mcp", name]
-            })
         } else {
             let mut obj = Map::new();
             obj.insert(
@@ -415,9 +524,60 @@ fn write_ephemeral_mcp_config(
         };
         map.insert(name.clone(), entry);
     }
+    Ok(serde_json::to_string_pretty(&json!({ "mcpServers": map }))?)
+}
 
-    let path = cfg_dir.join("mcp.json");
-    let rendered = serde_json::to_string_pretty(&json!({ "mcpServers": map }))?;
-    ir_core::write_file_atomic(&path, rendered)?;
-    Ok(path)
+fn render_ephemeral_codex_toml(
+    servers: &BTreeMap<String, McpServerSpec>,
+) -> anyhow::Result<String> {
+    let mut out = String::from("# Ephemeral Codex config generated by irx.\n");
+    for (name, spec) in servers {
+        let key = format_toml_key(name)?;
+        out.push_str(&format!("\n[mcp_servers.{key}]\n"));
+        if spec.transport == "streamable-http" || spec.transport == "http" {
+            if let Some(url) = &spec.url {
+                out.push_str(&format!("url = {}\n", serde_json::to_string(url)?));
+            }
+            if !spec.headers.is_empty() {
+                out.push_str(&format!(
+                    "http_headers = {}\n",
+                    format_toml_inline_table(&spec.headers)?
+                ));
+            }
+        } else {
+            let cmd = spec.command.as_deref().unwrap_or("npx");
+            out.push_str(&format!("command = {}\n", serde_json::to_string(cmd)?));
+            if !spec.args.is_empty() {
+                out.push_str(&format!("args = {}\n", serde_json::to_string(&spec.args)?));
+            }
+            if !spec.env.is_empty() {
+                out.push_str(&format!("env = {}\n", format_toml_inline_table(&spec.env)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn format_toml_key(key: &str) -> anyhow::Result<String> {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Ok(key.to_string())
+    } else {
+        Ok(serde_json::to_string(key)?)
+    }
+}
+
+fn format_toml_inline_table(map: &BTreeMap<String, String>) -> anyhow::Result<String> {
+    let mut pairs = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        pairs.push(format!(
+            "{} = {}",
+            format_toml_key(k)?,
+            serde_json::to_string(v)?
+        ));
+    }
+    Ok(format!("{{ {} }}", pairs.join(", ")))
 }

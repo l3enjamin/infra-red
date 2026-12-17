@@ -5,7 +5,7 @@ use crate::reaper::ReapConfig;
 use crate::reaper::spawn_and_reap_with_guards;
 use async_trait::async_trait;
 use ir_core::{ExecutionOutcome, IrError, NetworkMode, SandboxBackend, SpawnSpec};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Path to the system Seatbelt executable on macOS.
 pub const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
@@ -52,8 +52,34 @@ fn escape_sbpl(input: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// Canonicalizes `p` (or its deepest existing ancestor + relative suffix) so symlinks such
+/// as `/tmp` -> `/private/tmp` and `/var` -> `/private/var` never diverge between SBPL rules.
+fn canonicalize_sbpl_path(p: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return canon;
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = p;
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            return p.to_path_buf();
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cursor = parent;
+    }
+    p.to_path_buf()
+}
+
 fn escape_path(p: &Path) -> anyhow::Result<String> {
-    let s = p
+    let canonical = canonicalize_sbpl_path(p);
+    let s = canonical
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF-8 path for SBPL profile: {}", p.display()))?;
     escape_sbpl(s)
@@ -62,7 +88,8 @@ fn escape_path(p: &Path) -> anyhow::Result<String> {
 /// Generates a deterministic Seatbelt SBPL profile for `spec`.
 ///
 /// Seatbelt evaluates rules with last-match-wins precedence for conflicting path rules,
-/// so `.git`, `.infrared`, and `denied_paths` denies are emitted AFTER allow rules.
+/// so `.git`, `.infrared`, `read_only_paths` write-denies, and `denied_paths` denies are
+/// emitted AFTER allow rules, with all paths symlink-canonicalized.
 pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
     let mut lines = vec![
         "(version 1)".to_string(),
@@ -77,39 +104,55 @@ pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
     ];
 
     let ws_has_content = !spec.sandbox.workspace_root.as_os_str().is_empty();
-    let ws_is_rw = ws_has_content
-        && spec
-            .sandbox
+    let canon_ws = ws_has_content.then(|| canonicalize_sbpl_path(&spec.sandbox.workspace_root));
+    let ws_is_rw = canon_ws.as_ref().is_some_and(|ws| {
+        spec.sandbox
             .read_write_paths
             .iter()
-            .any(|p| p == &spec.sandbox.workspace_root);
+            .any(|p| canonicalize_sbpl_path(p) == *ws)
+    });
 
-    if ws_has_content {
-        let ws = escape_path(&spec.sandbox.workspace_root)?;
+    if let Some(ws) = &canon_ws {
+        let ws_s = escape_sbpl(
+            ws.to_str()
+                .ok_or_else(|| anyhow::anyhow!("non-UTF-8 workspace_root path"))?,
+        )?;
         if ws_is_rw {
-            lines.push(format!("(allow file-read* file-write* (subpath \"{ws}\"))"));
+            lines.push(format!(
+                "(allow file-read* file-write* (subpath \"{ws_s}\"))"
+            ));
         } else {
-            lines.push(format!("(allow file-read* (subpath \"{ws}\"))"));
+            lines.push(format!("(allow file-read* (subpath \"{ws_s}\"))"));
         }
     }
 
     for ro in &spec.sandbox.read_only_paths {
-        let s = escape_path(ro)?;
+        let canon = canonicalize_sbpl_path(ro);
+        if canon_ws.as_ref() == Some(&canon) {
+            continue;
+        }
+        let s = escape_path(&canon)?;
         lines.push(format!("(allow file-read* (subpath \"{s}\"))"));
     }
 
     for rw in &spec.sandbox.read_write_paths {
-        if ws_has_content && rw == &spec.sandbox.workspace_root {
+        let canon = canonicalize_sbpl_path(rw);
+        if canon_ws.as_ref() == Some(&canon) {
             continue;
         }
-        let s = escape_path(rw)?;
+        let s = escape_path(&canon)?;
         lines.push(format!("(allow file-read* file-write* (subpath \"{s}\"))"));
     }
 
-    // Last-rule-wins denies for protected workspace subdirectories and denied paths.
-    if ws_has_content {
-        let git_path = escape_path(&spec.sandbox.workspace_root.join(".git"))?;
-        let ir_path = escape_path(&spec.sandbox.workspace_root.join(".infrared"))?;
+    // Last-rule-wins denies for read-only subpaths, protected `.git`/`.infrared`, and denied paths.
+    for ro in &spec.sandbox.read_only_paths {
+        let s = escape_path(ro)?;
+        lines.push(format!("(deny file-write* (subpath \"{s}\"))"));
+    }
+
+    if let Some(ws) = &canon_ws {
+        let git_path = escape_path(&ws.join(".git"))?;
+        let ir_path = escape_path(&ws.join(".infrared"))?;
         lines.push(format!("(deny file-write* (subpath \"{git_path}\"))"));
         lines.push(format!("(deny file-write* (subpath \"{ir_path}\"))"));
     }
@@ -124,8 +167,12 @@ pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
             lines.push("(deny network*)".to_string());
         }
         NetworkMode::ProxyAllowlist { proxy_addr, .. } => {
+            let port = extract_proxy_port(proxy_addr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NetworkMode::ProxyAllowlist requires an explicit valid proxy port in `{proxy_addr}`"
+                )
+            })?;
             lines.push("(deny network*)".to_string());
-            let port = extract_proxy_port(proxy_addr).unwrap_or(8080);
             lines.push(format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))"
             ));
@@ -139,12 +186,24 @@ pub fn generate_sbpl_profile(spec: &SpawnSpec) -> anyhow::Result<String> {
 }
 
 fn extract_proxy_port(proxy_addr: &str) -> Option<u16> {
-    let without_scheme = proxy_addr
-        .split_once("://")
-        .map_or(proxy_addr, |(_, rest)| rest);
+    let trimmed = proxy_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
     let authority = without_scheme.split('/').next().unwrap_or(without_scheme);
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (_, after_bracket) = rest.split_once(']')?;
+        let port_str = after_bracket.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        return (port > 0).then_some(port);
+    }
+
     let (_, port_str) = authority.rsplit_once(':')?;
-    port_str.parse::<u16>().ok()
+    let port = port_str.parse::<u16>().ok()?;
+    (port > 0).then_some(port)
 }
 
 #[async_trait]
@@ -205,7 +264,11 @@ impl SandboxBackend for SeatbeltBackend {
             if !spec.cwd.as_os_str().is_empty() {
                 cmd.current_dir(&spec.cwd);
             }
-            cmd.env_clear().envs(&spec.env);
+            cmd.env_clear();
+            if !spec.env.contains_key("PATH") {
+                cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+            }
+            cmd.envs(&spec.env);
             if let NetworkMode::ProxyAllowlist { proxy_addr, .. } = &spec.sandbox.network_mode {
                 for key in [
                     "HTTP_PROXY",
@@ -237,6 +300,7 @@ mod tests {
     #[test]
     fn sbpl_profile_orders_denies_after_allows_and_escapes_paths() {
         let ws = PathBuf::from(r#"/Users/dev/my "quoted" repo"#);
+        let ro_sub = ws.join("locked-dir");
         let spec = SpawnSpec {
             program: PathBuf::from("/usr/bin/true"),
             args: vec![],
@@ -244,7 +308,7 @@ mod tests {
             env: BTreeMap::new(),
             sandbox: SandboxPolicy {
                 workspace_root: ws.clone(),
-                read_only_paths: vec![],
+                read_only_paths: vec![ro_sub],
                 read_write_paths: vec![ws.clone()],
                 denied_paths: vec![PathBuf::from("/Users/dev/.ssh")],
                 network_mode: NetworkMode::ProxyAllowlist {
@@ -263,6 +327,9 @@ mod tests {
         let allow_rw_pos = profile
             .find("(allow file-read* file-write* (subpath \"/Users")
             .unwrap();
+        let deny_ro_sub = profile
+            .find("(deny file-write* (subpath \"/Users/dev/my \\\"quoted\\\" repo/locked-dir\"))")
+            .unwrap();
         let deny_git_pos = profile
             .find("(deny file-write* (subpath \"/Users/dev/my \\\"quoted\\\" repo/.git\"))")
             .unwrap();
@@ -273,8 +340,32 @@ mod tests {
             .find("(deny file-read* file-write* (subpath \"/Users/dev/.ssh\"))")
             .unwrap();
 
+        assert!(deny_ro_sub > allow_rw_pos);
         assert!(deny_git_pos > allow_rw_pos);
         assert!(deny_ir_pos > allow_rw_pos);
         assert!(deny_ssh_pos > allow_rw_pos);
+    }
+
+    #[test]
+    fn extract_proxy_port_rejects_missing_or_malformed_ports_and_ipv6_literals() {
+        assert_eq!(extract_proxy_port("http://[::1]:9090"), Some(9090));
+        assert_eq!(extract_proxy_port("http://[::1]"), None);
+        assert_eq!(extract_proxy_port("http://127.0.0.1"), None);
+        assert_eq!(extract_proxy_port("http://127.0.0.1:0"), None);
+
+        let bad_spec = SpawnSpec {
+            program: PathBuf::from("/usr/bin/true"),
+            args: vec![],
+            cwd: PathBuf::from("/tmp"),
+            env: BTreeMap::new(),
+            sandbox: SandboxPolicy {
+                network_mode: NetworkMode::ProxyAllowlist {
+                    domains: vec!["api.github.com".into()],
+                    proxy_addr: "http://[::1]".into(),
+                },
+                ..SandboxPolicy::default()
+            },
+        };
+        assert!(generate_sbpl_profile(&bad_spec).is_err());
     }
 }
