@@ -61,10 +61,12 @@ fn path_str<'a>(p: &'a Path, context: &str) -> anyhow::Result<&'a str> {
     Ok(s)
 }
 
+#[cfg(target_os = "linux")]
 struct CreatedDirCleanup {
     paths: Vec<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for CreatedDirCleanup {
     fn drop(&mut self) {
         for p in self.paths.iter().rev() {
