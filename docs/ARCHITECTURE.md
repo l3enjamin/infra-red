@@ -13,6 +13,12 @@
 3. **Never Silently Clobber User Edits or Run Untrusted Hooks**:
    - Target config files emitted by `ir sync` are SHA-256 hashed into `.infrared/state/target-hashes.json`; hand-edited files require `--force`.
    - Lifecycle hooks and arbitrary stdio commands in cloned repositories remain quarantined until explicitly approved via `ir trust`.
+4. **Encapsulated Plugin Capability Boundaries**:
+   - Plugins declared with `visibility = "encapsulated"` (e.g., orchestrators owning private MCP servers, internal skills, and subagents) are never projected into ambient workspace configs.
+   - Instead, `ir sync` exposes only a thin public entrypoint facade, while `irx` / `ir-runtime` materializes the plugin's private MCPs, skills, and top-level subagents inside an isolated plugin-private config root (`AGY_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` / `CODEX_HOME`).
+5. **Non-Destructive Upstream Config Masking for Forked Repos**:
+   - Repositories declaring `[env].mask_upstream_configs` (e.g., `[".agents/skills"]`) never modify or delete git-tracked upstream files.
+   - `ir sync` projects the user's replacement skills/configs into `.infrared/overlay/`, and `ir-sandbox` / `ir-runtime` masks the upstream paths at runtime (via Linux `bwrap` bind-over-mounts, macOS SBPL read-deny + isolated config root, or shadow workspace fallback).
 
 ## 2. Crate Dependency Graph
 
@@ -72,3 +78,29 @@ flowchart TD
 | **VS Code / Copilot** | `.vscode/mcp.json` (**`servers`** key) | `.github/skills/<name>/SKILL.md` | **Must use `CowOrHardlink` (never symlinks)**; rewrites secret servers to `ir exec-mcp`. |
 | **Cursor** | `.cursor/mcp.json` (`mcpServers`) | `.cursor/skills/<name>/SKILL.md` | Deduplicates via CAS links; warns on unsupported Claude-only hooks. |
 | **Zed & JetBrains** | Dynamic per ACP `session/new` | `settings.json` / `~/.jetbrains/acp.json` | **Writes absolute binary paths** for JetBrains (no login shell). |
+
+---
+
+## 5. Reference Use Cases & Architectural Requirements
+
+These canonical scenarios serve as acceptance criteria for future phases and architectural reviews.
+
+### Use Case A: Encapsulated Multi-Component Plugin Scopes (`IR-306`)
+
+- **Problem**: A plugin bundles a primary orchestrator agent together with private MCP servers, internal skills, and specialized subagents that are designed to be invoked *only* by that primary agent. When projected flatly into ambient workspace directories (`.agents/`, `.mcp.json`, `.claude/`), any unrelated agent can invoke the private MCPs or subagents without the orchestrator's context or invariants. Conversely, nesting subagents inside a plugin subfolder prevents runtimes that only scan top-level subagent directories from discovering them.
+- **Architectural Requirements**:
+  1. **Visibility Declaration (`ir-manifest`)**: `[plugins.<name>]` must support `visibility = "encapsulated"` (default `"public"`) and an explicit `entrypoint` identifier; `CanonicalPlugin` must parse `subagents` alongside `hooks`, `skill_paths`, and `mcp_servers`.
+  2. **Facade-Only Ambient Projection (`ir-targets`)**: When `visibility = "encapsulated"`, `ir sync` must not project the plugin's internal MCP servers, skills, or subagents into ambient workspace target configs. It may only expose a thin entrypoint facade (such as `irx_run_plugin`).
+  3. **Plugin-Private Config Root (`ir-runtime`, `ir-mcp-server`, `irx`)**: Invoking the plugin via `irx_run_plugin` or `irx --plugin <name>` must materialize an isolated, ephemeral config root (`AGY_CONFIG_DIR` / `CLAUDE_CONFIG_DIR` / `CODEX_HOME`) where the plugin's private MCPs, skills, and top-level subagents are placed at standard discovery paths exclusively for that plugin's primary agent.
+
+### Use Case B: Non-Destructive Upstream Config Masking in Forked Repositories (`IR-307`)
+
+- **Problem**: A forked repository contains upstream `.agents/skills/` (or other target configs) that conflict with the developer's workflow. Deleting or editing those tracked files creates merge conflicts with upstream; running the agent from a parent directory or using `sparse-checkout` breaks workspace portability when the fork is pushed to and cloned from GitHub.
+- **Architectural Requirements**:
+  1. **Declarative Masking (`ir-manifest`)**: `[env]` must support `mask_upstream_configs = [...]` (e.g. `[".agents/skills"]`) in `infra-red.toml` so the user's own skills (sourced from non-conflicting paths or pinned `git:` specs) are tracked portably in Git without modifying upstream files.
+  2. **Overlay Projection (`ir-targets`)**: `ir sync` must route projections for any masked target path to `.infrared/overlay/<target_path>` (gitignored) rather than writing into the git-tracked upstream path.
+  3. **Runtime Path Masking (`ir-sandbox`, `ir-runtime`)**:
+     - On Linux (`bwrap`), bind-over-mount `.infrared/overlay/<target_path>` (or an empty `tmpfs` if no replacement skills are configured) onto `<workspace>/<target_path>` so upstream files are invisible to the agent while `git status` remains clean.
+     - On macOS (`sandbox-exec`), deny reads to `<workspace>/<target_path>` in SBPL and serve replacement skills from the isolated config root.
+     - On Windows or non-sandboxed runs, construct a shadow workspace under `.infrared/workspace/` excluding masked upstream paths and exposing the overlay.
+

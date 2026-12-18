@@ -88,11 +88,13 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ## Phase 3: Sandboxing & Ephemeral `irx` (Completed)
 
-- **`IR-301` (`crates/ir-sandbox`)**: Implemented `process-wrap` process-group / Job Object reaping (`SIGTERM` -> grace wait -> `SIGKILL`) with orphan-process and escalation tests.
-- **`IR-302` (`crates/ir-sandbox`)**: Implemented Linux `bwrap`+`seccomp` (with `.git`/`.infrared` read-only re-binds and Ubuntu AppArmor userns diagnostic) and macOS `/usr/bin/sandbox-exec` SBPL generator.
-- **`IR-303` (`crates/ir-sandbox`)**: Implemented Windows Job Object backend (with `WindowsConfinementStrategy` MXC trait seam and fail-closed default strategy) and opt-in `--sandbox=oci` backend.
-- **`IR-304` (`crates/ir-mcp-server`)**: Implemented `IrxMcpServer` (`irx_list_catalog`, `irx_run_isolated`) over `rmcp` stdio + Streamable HTTP with SEP-2663 MCP Tasks support.
-- **`IR-305` (`crates/irx`)**: Wired `irx --agent ... --with ...` one-shot CLI and `irx serve-mcp` (`stdio` and loopback `streamable-http`).
+- **`IR-301` (`crates/ir-sandbox`)**: Implement `process-wrap` process-group / Job Object reaping (`SIGTERM` -> grace wait -> `SIGKILL`) with orphan-process stress tests.
+- **`IR-302` (`crates/ir-sandbox`)**: Implement Linux `bwrap`+`seccomp` (with `.git`/`.infrared` read-only re-binds and Ubuntu AppArmor userns diagnostic) and macOS `/usr/bin/sandbox-exec` SBPL generator.
+- **`IR-303` (`crates/ir-sandbox`)**: Implement Windows Restricted Token + Job Object backend (with MXC trait seam) and opt-in `--sandbox=oci` backend.
+- **`IR-304` (`crates/ir-mcp-server`)**: Wire `IrxMcpServer` (`irx_list_catalog`, `irx_run_isolated`, `irx_run_plugin`) over `rmcp` stdio + Streamable HTTP with MCP Tasks support.
+- **`IR-305` (`crates/irx`)**: Wire `irx --agent ... --with ...` / `irx --plugin <name>` one-shot CLI and `irx serve-mcp`.
+- **`IR-306` (`crates/ir-manifest`, `crates/ir-targets`, `crates/ir-runtime`, `crates/ir-mcp-server`)**: Implement encapsulated plugin scopes (`visibility = "encapsulated"`, `entrypoint`, `subagents` in `CanonicalPlugin`) so internal MCPs/skills/subagents stay out of ambient workspace configs and materialize only inside a plugin-private isolated config root invoked via `irx_run_plugin` / `irx --plugin <name>`.
+- **`IR-307` (`crates/ir-manifest`, `crates/ir-targets`, `crates/ir-runtime`, `crates/ir-sandbox`)**: Implement `[env].mask_upstream_configs` + `.infrared/overlay/` projection and runtime workspace masking (`bwrap` bind-over-mounts on Linux, SBPL read-deny + isolated config root on macOS, shadow workspace fallback on Windows) so forked repos hide unwanted upstream `.agents/skills` while tracking user skills portably in Git.
 
 ---
 
