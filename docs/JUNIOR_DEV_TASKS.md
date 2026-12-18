@@ -96,8 +96,8 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ---
 
-## Phase 4: ACP Conductor & Tier-2 Egress Proxy
+## Phase 4: ACP Conductor & Tier-2 Egress Proxy (Completed)
 
-- **`IR-401` (`crates/ir-acp`)**: Implement ACP v1 Conductor (`ir acp-serve`) dynamically injecting locked MCP servers into `session/new` / `session/load` and handling `agy acp` auth handshake.
-- **`IR-402` (`crates/ir-targets`)**: Implement Zed and JetBrains adapters (enforcing absolute binary paths for JetBrains).
-- **`IR-403` (`crates/ir-secrets`)**: Implement loopback HTTP/SOCKS5 secret-swapping proxy with post-policy DNS resolution.
+- **`IR-401` (`crates/ir-acp`, `crates/infra-red`)**: Implemented ACP v1 Conductor bridge (`AcpConductorBridge`, `ir acp-serve`) dynamically injecting profile-scoped locked MCP servers (`stdio` trampolined via `ir exec-mcp` without raw secrets, plus capability-gated `http`/`sse`) into `session/new` / `session/load`, preserving `auth_methods`/`authenticate` handshakes, and relaying bidirectional JSON-RPC streams without blocking.
+- **`IR-402` (`crates/ir-targets`)**: Implemented `ZedAdapter` (`.zed/settings.json`) and `JetBrainsAdapter` (`.jetbrains/acp.json` enforcing absolute `ir` binary paths via `resolve_ir_binary_path`) along with `ir doctor` plaintext scanning for Zed and JetBrains config files.
+- **`IR-403` (`crates/ir-secrets`)**: Implemented Tier-2 loopback-only HTTP (`CONNECT` + HTTP proxy) and RFC 1928 SOCKS5 secret-swapping egress proxy (`EgressProxyServer`) with pre-DNS domain allowlisting, post-DNS SSRF IP validation, and chunk-boundary-safe `PlaceholderStreamFilter` zeroizing buffers.

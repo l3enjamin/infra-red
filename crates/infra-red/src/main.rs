@@ -1,6 +1,10 @@
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use ir_core::{ArtifactKind, ArtifactSource, ResolvedArtifact, SecretProvider, write_file_atomic};
+use ir_acp::AcpConductorBridge;
+use ir_core::{
+    ArtifactKind, ArtifactSource, ProtocolBridge, ResolvedArtifact, SecretProvider,
+    write_file_atomic,
+};
 use ir_manifest::lockfile::Lockfile;
 use ir_manifest::manifest::{
     McpServerSpec, PluginSpec, ProjectManifest, SkillSpec, remove_manifest_entry,
@@ -144,8 +148,21 @@ enum Commands {
     },
     /// Start the ACP v1 Conductor proxy for Zed and JetBrains IDEs (Ticket IR-401).
     AcpServe {
+        /// Project root containing `infra-red.toml` (defaults to `--project-dir` or cwd).
         #[arg(long)]
         project: Option<PathBuf>,
+        /// Target agent (`claude`, `codex`, `agy`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Active profile from `infra-red.toml` scoping injected MCP servers.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Override the downstream ACP agent executable explicitly.
+        #[arg(long)]
+        command: Option<PathBuf>,
+        /// Arguments passed to `--command` after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
     },
 }
 
@@ -243,7 +260,16 @@ async fn async_main() -> anyhow::Result<()> {
             profile,
             args,
         } => cmd_run(&project_root, agent.as_deref(), profile.as_deref(), &args).await?,
-        Commands::AcpServe { .. } => todo!("IR-401: Implement `ir acp-serve`"),
+        Commands::AcpServe {
+            project,
+            agent,
+            profile,
+            command,
+            args,
+        } => {
+            let acp_root = project.unwrap_or_else(|| project_root.clone());
+            cmd_acp_serve(&acp_root, agent, profile, command, args).await?
+        }
     }
 
     Ok(())
@@ -990,10 +1016,39 @@ async fn exec_mcp_with_provider(
         resolved_secrets.insert(env_key.clone(), secret);
     }
 
+    let (proxy_handle, child_secrets) = if !spec.network_allowlist.is_empty() {
+        let bindings: Vec<ir_secrets::ProxySecretBinding> = resolved_secrets
+            .iter()
+            .map(|(env_key, secret)| ir_secrets::ProxySecretBinding {
+                placeholder: format!("IR_PROXY_SECRET_{env_key}"),
+                secret: secret.clone(),
+                allowed_domains: spec.network_allowlist.clone(),
+            })
+            .collect();
+        let placeholders: BTreeMap<String, Zeroizing<String>> = resolved_secrets
+            .keys()
+            .map(|env_key| {
+                (
+                    env_key.clone(),
+                    Zeroizing::new(format!("IR_PROXY_SECRET_{env_key}")),
+                )
+            })
+            .collect();
+        let handle = ir_secrets::EgressProxyServer::start(ir_secrets::EgressProxyConfig {
+            global_allowed_domains: spec.network_allowlist.clone(),
+            bindings,
+            ..ir_secrets::EgressProxyConfig::default()
+        })
+        .await?;
+        (Some(handle), placeholders)
+    } else {
+        (None, resolved_secrets)
+    };
+
     let expanded_args: Vec<Zeroizing<String>> = spec
         .args
         .iter()
-        .map(|arg| expand_arg_secrets(arg, &resolved_secrets))
+        .map(|arg| expand_arg_secrets(arg, &child_secrets))
         .collect();
 
     let mut cmd = tokio::process::Command::new(command);
@@ -1004,16 +1059,27 @@ async fn exec_mcp_with_provider(
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    for (env_key, secret) in &resolved_secrets {
+    for (env_key, secret) in &child_secrets {
         cmd.env(env_key, secret.as_str());
     }
+    if let Some(handle) = &proxy_handle {
+        for (k, v) in handle.proxy_env_vars() {
+            cmd.env(k, v);
+        }
+    }
 
-    cmd.stdin(std::process::Stdio::inherit())
+    let status = cmd
+        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .status()
         .await
-        .with_context(|| format!("failed to spawn MCP server `{server_name}` (`{command}`)"))
+        .with_context(|| format!("failed to spawn MCP server `{server_name}` (`{command}`)"));
+
+    if let Some(handle) = proxy_handle {
+        handle.shutdown().await;
+    }
+    status
 }
 
 fn expand_arg_secrets(
@@ -1384,6 +1450,37 @@ async fn cmd_run(
     }
 
     Ok(())
+}
+
+async fn cmd_acp_serve(
+    project_root: &Path,
+    agent: Option<String>,
+    profile: Option<String>,
+    command: Option<PathBuf>,
+    args: Vec<String>,
+) -> anyhow::Result<()> {
+    if command.is_none() && !args.is_empty() {
+        anyhow::bail!("extra trailing arguments require `--command <PATH>`");
+    }
+
+    let mut bridge = AcpConductorBridge::new(project_root.to_path_buf());
+    if let Some(a) = agent {
+        bridge = bridge.with_agent(a);
+    }
+    if let Some(p) = profile {
+        bridge = bridge.with_profile(p);
+    }
+    if let Some(cmd) = command {
+        bridge = bridge.with_downstream_command(cmd, args);
+    }
+
+    // Never print diagnostics to stdout: stdout is reserved exclusively for ACP JSON-RPC frames.
+    tracing::info!(
+        protocol = bridge.protocol_name(),
+        project = %bridge.project_root.display(),
+        "starting ACP v1 Conductor bridge"
+    );
+    bridge.serve().await
 }
 
 fn ensure_gitignore_entries(project_root: &Path) -> anyhow::Result<()> {

@@ -2781,6 +2781,7 @@ dependencies = [
  "ir-store",
  "ir-targets",
  "keyring-core",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
@@ -2828,7 +2829,11 @@ dependencies = [
  "ir-core",
  "ir-manifest",
  "ir-runtime",
+ "ir-store",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2942,6 +2947,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tracing",
+ "url",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
  "zeroize",
