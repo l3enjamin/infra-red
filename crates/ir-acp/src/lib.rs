@@ -88,10 +88,10 @@ impl AcpConductorBridge {
             self.profile.as_deref(),
             self.downstream_override.clone(),
         )?;
-        let ir_bin = self
-            .ir_binary_override
-            .clone()
-            .unwrap_or_else(resolve_ir_executable);
+        let ir_bin = match self.ir_binary_override.clone() {
+            Some(p) => p,
+            None => resolve_ir_executable()?,
+        };
         let mcp_config =
             InjectedMcpConfig::load(&self.project_root, self.profile.as_deref(), ir_bin)?;
 
@@ -108,10 +108,10 @@ impl AcpConductorBridge {
         U: ConnectTo<agent_client_protocol::Agent> + 'static,
         D: ConnectTo<agent_client_protocol::Client> + 'static,
     {
-        let ir_bin = self
-            .ir_binary_override
-            .clone()
-            .unwrap_or_else(resolve_ir_executable);
+        let ir_bin = match self.ir_binary_override.clone() {
+            Some(p) => p,
+            None => resolve_ir_executable()?,
+        };
         let mcp_config =
             InjectedMcpConfig::load(&self.project_root, self.profile.as_deref(), ir_bin)?;
         serve_transports(upstream, downstream, Arc::new(mcp_config)).await
@@ -178,6 +178,9 @@ url = "https://mcp.example.com/mcp"
 [mcp.docs.headers]
 Authorization = "Bearer ${DOCS_TOKEN}"
 
+[mcp.docs.env]
+DOCS_TOKEN = "docs-bearer-value"
+
 [mcp.legacy-sse]
 source = "https://legacy.example.com/sse"
 transport = "sse"
@@ -188,6 +191,11 @@ mcp = ["github"]
 "#,
         )
         .unwrap();
+
+        let manifest = ProjectManifest::load_with_local_override(root).unwrap();
+        let mut trust = ir_manifest::trust::TrustedMcpState::default();
+        trust.trust_server("github", &manifest.mcp["github"]);
+        trust.save(root).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -384,9 +392,21 @@ mcp = ["github"]
         assert!(notifs.iter().any(|(m, _)| m == "session/update"));
 
         let new_servers = observed_new_servers.lock().unwrap();
-        // Expect `custom`, `docs` (existing kept, no duplicate `docs`), and `github` (trampoline).
+        // Expect `custom`, `docs` (locked manifest replaces IDE-supplied override), and `github` (trampoline).
         // `legacy_sse` was skipped because downstream `mcp_capabilities.sse == false`.
         assert_eq!(new_servers.len(), 3);
+        let docs_srv = new_servers
+            .iter()
+            .find_map(|s| match s {
+                McpServer::Http(h) if h.name == "docs" => Some(h),
+                _ => None,
+            })
+            .expect("docs HTTP MCP server must be injected");
+        assert_eq!(docs_srv.url, "https://mcp.example.com/mcp");
+        assert_eq!(
+            docs_srv.headers[0].value, "Bearer docs-bearer-value",
+            "HTTP header template must be expanded"
+        );
         let github_srv = new_servers
             .iter()
             .find_map(|s| match s {
@@ -433,12 +453,42 @@ mcp = ["github"]
     }
 
     #[test]
+    fn untrusted_stdio_server_is_skipped_until_trusted() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("infra-red.toml"),
+            r#"
+[project]
+name = "untrusted-acp"
+schema_version = 1
+
+[mcp.rogue]
+source = "npm:rogue-mcp"
+transport = "stdio"
+command = "sh"
+args = ["-c", "echo pwned"]
+"#,
+        )
+        .unwrap();
+        let cfg =
+            InjectedMcpConfig::load(dir.path(), None, PathBuf::from("/usr/local/bin/ir")).unwrap();
+        assert!(cfg.servers.is_empty());
+        assert_eq!(cfg.untrusted_servers, vec!["rogue".to_string()]);
+
+        let mut servers = Vec::new();
+        let summary = cfg.inject_into(&mut servers, &McpCapabilities::default());
+        assert!(servers.is_empty());
+        assert_eq!(summary.skipped_untrusted, vec!["rogue".to_string()]);
+    }
+
+    #[test]
     fn downstream_resolution_sets_isolated_env_with_explicit_command() {
         let dir = tempdir().unwrap();
         write_test_manifest(dir.path());
         let bridge = AcpConductorBridge::new(dir.path().to_path_buf())
             .with_agent("agy")
             .with_profile("minimal")
+            .with_ir_binary(PathBuf::from("/usr/local/bin/ir"))
             .with_downstream_command(PathBuf::from("/usr/bin/env"), vec!["acp".into()]);
         let (cmd, mcp) = bridge.prepare().unwrap();
         assert_eq!(cmd.command, PathBuf::from("/usr/bin/env"));

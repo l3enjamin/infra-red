@@ -156,31 +156,48 @@ pub(crate) fn collect_locked_artifacts(
         return Ok(Vec::new());
     }
     let lock = Lockfile::from_file(&lock_path)?;
+    let cas = ir_store::CasStore::default_store()?;
     let mut active = Vec::new();
 
     for name in scoped_mcp.keys() {
         let id = format!("mcp:{name}");
         if let Some(pkg) = lock.find_package(&id) {
+            let version = ir_core::semver::Version::parse(&pkg.version).with_context(|| {
+                format!(
+                    "invalid semver version `{}` for locked package `{}`",
+                    pkg.version, pkg.id
+                )
+            })?;
+            let cas_path = cas
+                .object_path(&pkg.integrity)
+                .unwrap_or_else(|_| project_root.to_path_buf());
             active.push(ResolvedArtifact {
                 id: pkg.id.clone(),
                 kind: ArtifactKind::McpServer,
-                version: ir_core::semver::Version::parse(&pkg.version)
-                    .unwrap_or_else(|_| ir_core::semver::Version::new(0, 0, 0)),
+                version,
                 integrity_sha256: pkg.integrity.clone(),
-                cas_path: project_root.to_path_buf(),
+                cas_path,
             });
         }
     }
     for name in scoped_skills.keys() {
         let id = format!("skill:{name}");
         if let Some(pkg) = lock.find_package(&id) {
+            let version = ir_core::semver::Version::parse(&pkg.version).with_context(|| {
+                format!(
+                    "invalid semver version `{}` for locked package `{}`",
+                    pkg.version, pkg.id
+                )
+            })?;
+            let cas_path = cas
+                .object_path(&pkg.integrity)
+                .unwrap_or_else(|_| project_root.to_path_buf());
             active.push(ResolvedArtifact {
                 id: pkg.id.clone(),
                 kind: ArtifactKind::Skill,
-                version: ir_core::semver::Version::parse(&pkg.version)
-                    .unwrap_or_else(|_| ir_core::semver::Version::new(0, 0, 0)),
+                version,
                 integrity_sha256: pkg.integrity.clone(),
-                cas_path: project_root.to_path_buf(),
+                cas_path,
             });
         }
     }
@@ -188,95 +205,26 @@ pub(crate) fn collect_locked_artifacts(
     Ok(active)
 }
 
-/// Resolves the `ir` executable path for MCP trampolines launched by ACP agents.
-pub fn resolve_ir_executable() -> PathBuf {
-    if let Ok(explicit) = std::env::var("IR_BINARY_PATH")
-        && !explicit.trim().is_empty()
-    {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_absolute() {
-            return p;
-        }
-    }
-
-    if let Ok(exe) = std::env::current_exe() {
-        let is_ir = exe
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| {
-                #[cfg(windows)]
-                {
-                    stem.eq_ignore_ascii_case("ir")
-                }
-                #[cfg(not(windows))]
-                {
-                    stem == "ir"
-                }
-            });
-        if is_ir {
-            return canonicalize_project_root(&exe);
-        }
-    }
-
-    if let Some(on_path) = find_on_path("ir") {
-        return canonicalize_project_root(&on_path);
-    }
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(parent) = exe.parent()
-    {
-        #[cfg(windows)]
-        let bin_name = "ir.exe";
-        #[cfg(not(windows))]
-        let bin_name = "ir";
-
-        let sibling = parent.join(bin_name);
-        if is_executable_file(&sibling) {
-            return canonicalize_project_root(&sibling);
-        }
-        if parent.file_name().and_then(|s| s.to_str()) == Some("deps")
-            && let Some(grandparent) = parent.parent()
-        {
-            let target_bin = grandparent.join(bin_name);
-            if is_executable_file(&target_bin) {
-                return canonicalize_project_root(&target_bin);
-            }
-        }
-    }
-
-    PathBuf::from("ir")
+/// Resolves the `ir` executable path for MCP trampolines launched by ACP agents, failing closed
+/// if no executable binary can be located.
+pub fn resolve_ir_executable() -> anyhow::Result<PathBuf> {
+    ir_core::resolve_ir_binary_path(None).map_err(Into::into)
 }
 
 pub(crate) fn canonicalize_project_root(path: &Path) -> PathBuf {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        if path.is_relative() {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        } else {
-            path.to_path_buf()
-        }
-    });
-    #[cfg(windows)]
-    {
-        if let Some(s) = resolved.to_str()
-            && let Some(stripped) = s.strip_prefix(r"\\?\")
-            && !stripped.starts_with(r"UNC\")
-        {
-            return PathBuf::from(stripped);
-        }
+    if path.exists() {
+        ir_core::canonical_display_path(path)
+    } else if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
     }
-    resolved
 }
 
 pub(crate) fn find_on_path(bin_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var).filter(|d| !d.as_os_str().is_empty()) {
-        if let Some(found) = find_executable_in_dir(&dir, bin_name) {
-            return Some(found);
-        }
-    }
-    None
+    ir_core::find_executable_on_path(bin_name)
 }
 
 fn discover_named_executable(
@@ -285,7 +233,7 @@ fn discover_named_executable(
     env_root: &Path,
 ) -> anyhow::Result<PathBuf> {
     let venv_bin = env_root.join("bin");
-    if let Some(found) = find_executable_in_dir(&venv_bin, bin_name) {
+    if let Some(found) = ir_core::find_executable_in_dir(&venv_bin, bin_name) {
         return Ok(found);
     }
 
@@ -300,41 +248,5 @@ fn discover_named_executable(
                 venv_bin.display()
             )
         }),
-    }
-}
-
-fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
-    #[cfg(windows)]
-    let candidates: Vec<PathBuf> = {
-        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
-        raw.split(';')
-            .filter(|e| !e.trim().is_empty())
-            .filter_map(|ext| {
-                let norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
-                (!norm.is_empty()).then(|| dir.join(format!("{bin_name}.{norm}")))
-            })
-            .collect()
-    };
-    #[cfg(not(windows))]
-    let candidates: Vec<PathBuf> = vec![dir.join(bin_name)];
-
-    candidates.into_iter().find(|p| is_executable_file(p))
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
     }
 }

@@ -251,6 +251,18 @@ mcp = ["github"]
     )
     .unwrap();
 
+    let trust_out = Command::new(ir_bin())
+        .args(["--project-dir"])
+        .arg(dir.path())
+        .args(["trust", "github"])
+        .output()
+        .unwrap();
+    assert!(
+        trust_out.status.success(),
+        "ir trust github failed: {}",
+        String::from_utf8_lossy(&trust_out.stderr)
+    );
+
     let agent_script = dir.path().join("mock_acp_agent.py");
     fs::write(
         &agent_script,
@@ -390,19 +402,32 @@ for line in sys.stdin:
         "session/new returned error: {sess_resp}"
     );
 
-    // Close client stdin once all responses have been observed.
+    // Close client stdin once all responses have been observed, then wait with a bounded timeout.
     drop(stdin);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("ir acp-serve did not exit within 5s after closing stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
     let mut trailing = String::new();
     {
         use std::io::Read;
         reader.read_to_string(&mut trailing).unwrap();
     }
-    let output = child.wait_with_output().unwrap();
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        use std::io::Read;
+        let _ = stderr.read_to_string(&mut stderr_buf);
+    }
     assert!(
-        output.status.success(),
-        "ir acp-serve exited with {}: stderr={}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+        status.success(),
+        "ir acp-serve exited with {status}: stderr={stderr_buf}"
     );
     if let Some(line) = trailing.lines().find(|l| !l.trim().is_empty()) {
         panic!("unexpected trailing non-empty stdout line after responses: `{line}`");

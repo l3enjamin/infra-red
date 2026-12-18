@@ -1016,10 +1016,39 @@ async fn exec_mcp_with_provider(
         resolved_secrets.insert(env_key.clone(), secret);
     }
 
+    let (proxy_handle, child_secrets) = if !spec.network_allowlist.is_empty() {
+        let bindings: Vec<ir_secrets::ProxySecretBinding> = resolved_secrets
+            .iter()
+            .map(|(env_key, secret)| ir_secrets::ProxySecretBinding {
+                placeholder: format!("IR_PROXY_SECRET_{env_key}"),
+                secret: secret.clone(),
+                allowed_domains: spec.network_allowlist.clone(),
+            })
+            .collect();
+        let placeholders: BTreeMap<String, Zeroizing<String>> = resolved_secrets
+            .keys()
+            .map(|env_key| {
+                (
+                    env_key.clone(),
+                    Zeroizing::new(format!("IR_PROXY_SECRET_{env_key}")),
+                )
+            })
+            .collect();
+        let handle = ir_secrets::EgressProxyServer::start(ir_secrets::EgressProxyConfig {
+            global_allowed_domains: spec.network_allowlist.clone(),
+            bindings,
+            ..ir_secrets::EgressProxyConfig::default()
+        })
+        .await?;
+        (Some(handle), placeholders)
+    } else {
+        (None, resolved_secrets)
+    };
+
     let expanded_args: Vec<Zeroizing<String>> = spec
         .args
         .iter()
-        .map(|arg| expand_arg_secrets(arg, &resolved_secrets))
+        .map(|arg| expand_arg_secrets(arg, &child_secrets))
         .collect();
 
     let mut cmd = tokio::process::Command::new(command);
@@ -1030,16 +1059,27 @@ async fn exec_mcp_with_provider(
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    for (env_key, secret) in &resolved_secrets {
+    for (env_key, secret) in &child_secrets {
         cmd.env(env_key, secret.as_str());
     }
+    if let Some(handle) = &proxy_handle {
+        for (k, v) in handle.proxy_env_vars() {
+            cmd.env(k, v);
+        }
+    }
 
-    cmd.stdin(std::process::Stdio::inherit())
+    let status = cmd
+        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit())
         .status()
         .await
-        .with_context(|| format!("failed to spawn MCP server `{server_name}` (`{command}`)"))
+        .with_context(|| format!("failed to spawn MCP server `{server_name}` (`{command}`)"));
+
+    if let Some(handle) = proxy_handle {
+        handle.shutdown().await;
+    }
+    status
 }
 
 fn expand_arg_secrets(

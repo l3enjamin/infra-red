@@ -8,3 +8,4 @@ pub mod lockfile;
 pub mod manifest;
 pub mod plugin;
 pub mod skill;
+pub mod trust;

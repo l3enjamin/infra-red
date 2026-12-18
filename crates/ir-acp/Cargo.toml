@@ -16,11 +16,12 @@ async-trait.workspace = true
 ir-core.workspace = true
 ir-manifest.workspace = true
 ir-runtime.workspace = true
-serde_json.workspace = true
+ir-store.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 
 [lints]
