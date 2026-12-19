@@ -328,7 +328,9 @@ async fn terminate_and_reap(
     grace_period: Duration,
 ) -> std::io::Result<ExitStatus> {
     let _ = child.signal(libc::SIGTERM);
-    signal_pgid(pgid, libc::SIGTERM);
+    if pgid_has_alive_members(pgid) {
+        signal_pgid(pgid, libc::SIGTERM);
+    }
 
     let deadline = Instant::now() + grace_period;
     let mut leader_status: Option<ExitStatus> = None;
@@ -349,9 +351,13 @@ async fn terminate_and_reap(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let _ = child.start_kill();
-    signal_pgid(pgid, libc::SIGKILL);
-    wait_pgid_gone(pgid, Duration::from_secs(2)).await;
+    if leader_status.is_none() {
+        let _ = child.start_kill();
+    }
+    if leader_status.is_none() || pgid_has_alive_members(pgid) {
+        signal_pgid(pgid, libc::SIGKILL);
+        wait_pgid_gone(pgid, Duration::from_secs(2)).await;
+    }
 
     match leader_status {
         Some(status) => Ok(status),

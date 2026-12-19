@@ -72,6 +72,7 @@ const BLOCKED_SYSCALLS_X86_64: &[u32] = &[
     428, // open_tree
     429, // move_mount
     430, // fsopen
+    431, // fsconfig
     432, // fsmount
     433, // fspick
     442, // mount_setattr
@@ -108,6 +109,7 @@ const BLOCKED_SYSCALLS_AARCH64: &[u32] = &[
     428, // open_tree
     429, // move_mount
     430, // fsopen
+    431, // fsconfig
     432, // fsmount
     433, // fspick
     442, // mount_setattr
@@ -255,7 +257,7 @@ mod tests {
         assert_eq!(eval_bpf(&x64, AUDIT_ARCH_X86_64, 0), SECCOMP_RET_ALLOW);
         assert_eq!(eval_bpf(&x64, AUDIT_ARCH_X86_64, 1), SECCOMP_RET_ALLOW);
         // High-risk syscalls denied with EPERM.
-        for nr in [101, 165, 250, 310, 321, 425, 428, 442] {
+        for nr in [101, 165, 250, 310, 321, 425, 428, 431, 442] {
             assert_eq!(
                 eval_bpf(&x64, AUDIT_ARCH_X86_64, nr),
                 SECCOMP_RET_ERRNO | EPERM_U32,
@@ -275,7 +277,7 @@ mod tests {
 
         let arm64 = generate_default_seccomp_bpf(SeccompArch::Aarch64);
         assert_eq!(eval_bpf(&arm64, AUDIT_ARCH_AARCH64, 63), SECCOMP_RET_ALLOW);
-        for nr in [40, 117, 219, 270, 280, 425, 428, 442] {
+        for nr in [40, 117, 219, 270, 280, 425, 428, 431, 442] {
             assert_eq!(
                 eval_bpf(&arm64, AUDIT_ARCH_AARCH64, nr),
                 SECCOMP_RET_ERRNO | EPERM_U32,

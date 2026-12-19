@@ -86,20 +86,20 @@ Use the in-memory test doubles in `crates/ir-core/src/testing.rs` (`InMemorySecr
 
 ---
 
-## Phase 3: Sandboxing & Ephemeral `irx` (Completed)
+## Phase 3: Sandboxing & Ephemeral `irx` (`IR-301`–`IR-305` Completed; `IR-306`–`IR-307` Deferred)
 
-- **`IR-301` (`crates/ir-sandbox`)**: Implement `process-wrap` process-group / Job Object reaping (`SIGTERM` -> grace wait -> `SIGKILL`) with orphan-process stress tests.
-- **`IR-302` (`crates/ir-sandbox`)**: Implement Linux `bwrap`+`seccomp` (with `.git`/`.infrared` read-only re-binds and Ubuntu AppArmor userns diagnostic) and macOS `/usr/bin/sandbox-exec` SBPL generator.
-- **`IR-303` (`crates/ir-sandbox`)**: Implement Windows Restricted Token + Job Object backend (with MXC trait seam) and opt-in `--sandbox=oci` backend.
-- **`IR-304` (`crates/ir-mcp-server`)**: Wire `IrxMcpServer` (`irx_list_catalog`, `irx_run_isolated`, `irx_run_plugin`) over `rmcp` stdio + Streamable HTTP with MCP Tasks support.
-- **`IR-305` (`crates/irx`)**: Wire `irx --agent ... --with ...` / `irx --plugin <name>` one-shot CLI and `irx serve-mcp`.
-- **`IR-306` (`crates/ir-manifest`, `crates/ir-targets`, `crates/ir-runtime`, `crates/ir-mcp-server`)**: Implement encapsulated plugin scopes (`visibility = "encapsulated"`, `entrypoint`, `subagents` in `CanonicalPlugin`) so internal MCPs/skills/subagents stay out of ambient workspace configs and materialize only inside a plugin-private isolated config root invoked via `irx_run_plugin` / `irx --plugin <name>`.
-- **`IR-307` (`crates/ir-manifest`, `crates/ir-targets`, `crates/ir-runtime`, `crates/ir-sandbox`)**: Implement `[env].mask_upstream_configs` + `.infrared/overlay/` projection and runtime workspace masking (`bwrap` bind-over-mounts on Linux, SBPL read-deny + isolated config root on macOS, shadow workspace fallback on Windows) so forked repos hide unwanted upstream `.agents/skills` while tracking user skills portably in Git.
+- **`IR-301` (`crates/ir-sandbox`)**: Implemented `process-wrap` process-group / Job Object reaping (`SIGTERM` -> grace wait -> `SIGKILL`) with orphan-process stress tests.
+- **`IR-302` (`crates/ir-sandbox`)**: Implemented Linux `bwrap`+`seccomp` (with `.git`/`.infrared` read-only re-binds, `.git` worktree/submodule `gitdir:` protection, minimal `/etc` subset, and Ubuntu AppArmor userns diagnostic) and macOS `/usr/bin/sandbox-exec` SBPL generator.
+- **`IR-303` (`crates/ir-sandbox`)**: Implemented Windows Restricted Token + Job Object backend (with MXC trait seam) and opt-in `--sandbox=oci` backend.
+- **`IR-304` (`crates/ir-mcp-server`)**: Wired `IrxMcpServer` (`irx_list_catalog`, `irx_run_isolated`) over `rmcp` stdio + Streamable HTTP with MCP Tasks support (`irx_run_plugin` deferred to `IR-306`).
+- **`IR-305` (`crates/irx`)**: Wired `irx --agent ... --with ...` one-shot CLI and `irx serve-mcp` (`irx --plugin <name>` deferred to `IR-306`).
+- **`IR-306` (`crates/ir-manifest`, `crates/ir-targets`, `crates/ir-runtime`, `crates/ir-mcp-server`) [Deferred]**: Implement encapsulated plugin scopes (`visibility = "encapsulated"`, `entrypoint`, `subagents` in `CanonicalPlugin`) so internal MCPs/skills/subagents stay out of ambient workspace configs and materialize only inside a plugin-private isolated config root invoked via `irx_run_plugin` / `irx --plugin <name>`.
+- **`IR-307` (`crates/ir-manifest`, `crates/ir-targets`, `crates/ir-runtime`, `crates/ir-sandbox`) [Deferred]**: Implement `[env].mask_upstream_configs` + `.infrared/overlay/` projection and runtime workspace masking (`bwrap` bind-over-mounts on Linux, SBPL read-deny + isolated config root on macOS, shadow workspace fallback on Windows) so forked repos hide unwanted upstream `.agents/skills` while tracking user skills portably in Git.
 
 ---
 
-## Phase 4: ACP Conductor & Tier-2 Egress Proxy (Completed)
+## Phase 4: ACP Conductor & Tier-2 Egress Proxy (Implemented, Pending Live IDE Verification)
 
 - **`IR-401` (`crates/ir-acp`, `crates/infra-red`)**: Implemented ACP v1 Conductor bridge (`AcpConductorBridge`, `ir acp-serve`) dynamically injecting profile-scoped locked MCP servers (`stdio` trampolined via `ir exec-mcp` without raw secrets, plus capability-gated `http`/`sse`) into `session/new` / `session/load`, preserving `auth_methods`/`authenticate` handshakes, and relaying bidirectional JSON-RPC streams without blocking.
 - **`IR-402` (`crates/ir-targets`)**: Implemented `ZedAdapter` (`.zed/settings.json`) and `JetBrainsAdapter` (`.jetbrains/acp.json` enforcing absolute `ir` binary paths via `resolve_ir_binary_path`) along with `ir doctor` plaintext scanning for Zed and JetBrains config files.
-- **`IR-403` (`crates/ir-secrets`)**: Implemented Tier-2 loopback-only HTTP (`CONNECT` + HTTP proxy) and RFC 1928 SOCKS5 secret-swapping egress proxy (`EgressProxyServer`) with pre-DNS domain allowlisting, post-DNS SSRF IP validation, and chunk-boundary-safe `PlaceholderStreamFilter` zeroizing buffers.
+- **`IR-403` (`crates/ir-secrets`)**: Implemented Tier-2 loopback-only HTTP (`CONNECT` + HTTP proxy) and RFC 1928 SOCKS5 secret-swapping egress proxy (`EgressProxyServer`) with pre-DNS domain allowlisting, post-DNS SSRF IP validation, and chunk-boundary-safe `PlaceholderStreamFilter` zeroizing buffers. Note: proxy env vars in `ir exec-mcp` are advisory without OS netns/firewall enforcement, though real secrets remain withheld from the child process.

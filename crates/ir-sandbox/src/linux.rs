@@ -120,7 +120,25 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
         ("--ro-bind-try", "/sbin", "/sbin"),
         ("--ro-bind-try", "/lib", "/lib"),
         ("--ro-bind-try", "/lib64", "/lib64"),
-        ("--ro-bind-try", "/etc", "/etc"),
+        // Minimal /etc subset to avoid exposing host secrets (e.g. /etc/ssh, /etc/ssl/private).
+        ("--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"),
+        ("--ro-bind-try", "/etc/ld.so.conf", "/etc/ld.so.conf"),
+        ("--ro-bind-try", "/etc/ld.so.conf.d", "/etc/ld.so.conf.d"),
+        ("--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs"),
+        (
+            "--ro-bind-try",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates",
+        ),
+        ("--ro-bind-try", "/etc/pki", "/etc/pki"),
+        ("--ro-bind-try", "/etc/passwd", "/etc/passwd"),
+        ("--ro-bind-try", "/etc/group", "/etc/group"),
+        ("--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"),
+        ("--ro-bind-try", "/etc/hosts", "/etc/hosts"),
+        ("--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"),
+        ("--ro-bind-try", "/etc/localtime", "/etc/localtime"),
+        ("--ro-bind-try", "/etc/timezone", "/etc/timezone"),
+        ("--ro-bind-try", "/etc/alternatives", "/etc/alternatives"),
     ] {
         args.push(flag.to_string());
         args.push(src.to_string());
@@ -218,10 +236,21 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
                         sub.display()
                     );
                 }
-                Ok(_) => {
+                Ok(meta) => {
                     args.push("--ro-bind".to_string());
                     args.push(s.to_string());
                     args.push(s.to_string());
+                    if protected == ".git"
+                        && meta.file_type().is_file()
+                        && let Some(gitdir) =
+                            resolve_gitdir_pointer(&spec.sandbox.workspace_root, &sub)
+                        && is_within_bound_roots(&gitdir, spec)
+                    {
+                        let gs = path_str(&gitdir, "resolved gitdir")?;
+                        args.push("--ro-bind".to_string());
+                        args.push(gs.to_string());
+                        args.push(gs.to_string());
+                    }
                 }
                 Err(_) if ws_is_rw => {
                     // Mask absent `.git`/`.infrared` on writable workspaces as empty read-only tmpfs.
@@ -243,10 +272,14 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
         let s = path_str(denied, "denied_paths")?;
         if let Ok(meta) = std::fs::symlink_metadata(denied) {
             if meta.file_type().is_dir() {
-                args.push("--tmpfs".to_string());
-                args.push(s.to_string());
+                if is_within_bound_roots(denied, spec) {
+                    args.push("--tmpfs".to_string());
+                    args.push(s.to_string());
+                }
             } else if meta.file_type().is_symlink() {
-                if let Ok(canon) = std::fs::canonicalize(denied) {
+                if let Ok(canon) = std::fs::canonicalize(denied)
+                    && is_within_bound_roots(&canon, spec)
+                {
                     let cs = path_str(&canon, "denied_paths symlink target")?;
                     if denied.is_dir() {
                         args.push("--tmpfs".to_string());
@@ -257,7 +290,7 @@ pub fn build_bwrap_args(spec: &SpawnSpec, seccomp_fd: Option<i32>) -> anyhow::Re
                         args.push(cs.to_string());
                     }
                 }
-            } else {
+            } else if is_within_bound_roots(denied, spec) {
                 args.push("--ro-bind".to_string());
                 args.push("/dev/null".to_string());
                 args.push(s.to_string());
@@ -312,6 +345,72 @@ fn is_broad_host_root(p: &Path) -> bool {
         p.to_str(),
         Some("/" | "/tmp" | "/var" | "/home" | "/Users" | "/opt" | "/usr")
     )
+}
+
+fn resolve_gitdir_pointer(workspace_root: &Path, git_file: &Path) -> Option<std::path::PathBuf> {
+    let content = std::fs::read_to_string(git_file).ok()?;
+    let raw = content
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let candidate = Path::new(raw);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        workspace_root.join(candidate)
+    };
+    std::fs::canonicalize(resolved).ok()
+}
+
+fn is_within_bound_roots(target: &Path, spec: &SpawnSpec) -> bool {
+    let target_canon = std::fs::canonicalize(target).ok();
+    let check_root = |root: &Path| {
+        if root.as_os_str().is_empty() {
+            return false;
+        }
+        if target.starts_with(root) {
+            return true;
+        }
+        match (target_canon.as_deref(), std::fs::canonicalize(root).ok()) {
+            (Some(tc), Some(rc)) => tc.starts_with(&rc),
+            _ => false,
+        }
+    };
+
+    if check_root(&spec.sandbox.workspace_root) {
+        return true;
+    }
+    if spec.sandbox.read_only_paths.iter().any(|p| check_root(p))
+        || spec.sandbox.read_write_paths.iter().any(|p| check_root(p))
+    {
+        return true;
+    }
+    [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.conf",
+        "/etc/ld.so.conf.d",
+        "/etc/ssl/certs",
+        "/etc/ca-certificates",
+        "/etc/pki",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/nsswitch.conf",
+        "/etc/hosts",
+        "/etc/resolv.conf",
+        "/etc/localtime",
+        "/etc/timezone",
+        "/etc/alternatives",
+    ]
+    .iter()
+    .any(|root| check_root(Path::new(root)))
 }
 
 #[cfg(target_os = "linux")]
@@ -526,6 +625,73 @@ mod tests {
     }
 
     #[test]
+    fn build_bwrap_args_narrows_etc_protects_gitdir_pointer_and_skips_unbound_denied_symlink() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("worktree");
+        let real_gitdir = dir.path().join("repo-gitdir");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&real_gitdir).unwrap();
+        let real_gitdir_canon = std::fs::canonicalize(&real_gitdir).unwrap();
+        std::fs::write(
+            ws.join(".git"),
+            format!("gitdir: {}\n", real_gitdir_canon.display()),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (_outside_dir, denied_paths) = {
+            let outside_dir = tempdir().unwrap();
+            let outside_secret = outside_dir.path().join("outside.txt");
+            std::fs::write(&outside_secret, "secret").unwrap();
+            let outside_link = ws.join("outside_link");
+            std::os::unix::fs::symlink(&outside_secret, &outside_link).unwrap();
+            (outside_dir, vec![outside_link])
+        };
+        #[cfg(not(unix))]
+        let denied_paths = vec![];
+
+        let spec = SpawnSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), "true".into()],
+            cwd: ws.clone(),
+            env: BTreeMap::new(),
+            sandbox: SandboxPolicy {
+                workspace_root: ws.clone(),
+                read_only_paths: vec![],
+                read_write_paths: vec![ws.clone(), real_gitdir_canon.clone()],
+                denied_paths,
+                network_mode: NetworkMode::Disabled,
+            },
+        };
+
+        let args = build_bwrap_args(&spec, None).unwrap();
+        // Full /etc must not be mounted.
+        assert!(
+            !args
+                .windows(3)
+                .any(|w| w == ["--ro-bind-try", "/etc", "/etc"])
+        );
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"])
+        );
+
+        let gd_s = real_gitdir_canon.to_string_lossy().into_owned();
+        let rw_gd_pos = args
+            .windows(3)
+            .position(|w| w == ["--bind", &gd_s, &gd_s])
+            .expect("gitdir RW bind present");
+        let ro_gd_pos = args
+            .windows(3)
+            .position(|w| w == ["--ro-bind", &gd_s, &gd_s])
+            .expect("gitdir RO re-bind present");
+        assert!(ro_gd_pos > rw_gd_pos);
+
+        // No /dev/null bind should be emitted for a symlink target outside all bound trees.
+        assert!(!args.windows(2).any(|w| w == ["--ro-bind", "/dev/null"]));
+    }
+
+    #[test]
     fn build_bwrap_args_fails_closed_on_proxy_allowlist_and_ro_home() {
         let dir = tempdir().unwrap();
         let ws = dir.path();
@@ -562,7 +728,10 @@ mod tests {
     #[tokio::test]
     async fn live_bwrap_protects_git_and_infrared_even_when_workspace_is_rw() {
         let backend = BubblewrapBackend::new();
-        if backend.is_available().is_err() {
+        if let Err(err) = backend.is_available() {
+            eprintln!(
+                "SKIPPED: live_bwrap_protects_git_and_infrared_even_when_workspace_is_rw: {err}"
+            );
             return;
         }
 
