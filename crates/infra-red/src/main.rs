@@ -1216,13 +1216,22 @@ fn collect_active_locked_artifacts(
     Ok(active)
 }
 
+fn reject_symlink_path(path: &Path) -> anyhow::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing to follow symlink at `{}`", path.display());
+    }
+    Ok(())
+}
+
 fn write_scoped_runtime_config(
     env_root: &Path,
     runtime_id: &str,
     profile_name: Option<&str>,
     scoped_mcp: &BTreeMap<String, McpServerSpec>,
     use_trampoline: bool,
-) -> anyhow::Result<Option<PathBuf>> {
+) -> anyhow::Result<Option<(PathBuf, Option<PathBuf>)>> {
     match runtime_id {
         "claude" => {
             let Some(profile) = profile_name else {
@@ -1237,15 +1246,28 @@ fn write_scoped_runtime_config(
                 "mcp-profile-{}.json",
                 sanitize_manifest_name(profile)
             ));
+            reject_symlink_path(&cfg_path)?;
             write_file_atomic(&cfg_path, rendered)?;
-            Ok(Some(cfg_path))
+            Ok(Some((cfg_path, None)))
         }
         "codex" => {
             let Some((_rel, rendered)) = render_target_config("codex", scoped_mcp, use_trampoline)?
             else {
                 return Ok(None);
             };
-            let cfg_path = env_root.join("config").join("codex").join("config.toml");
+            let (cfg_dir, profile_home) = if let Some(profile) = profile_name {
+                let d = env_root
+                    .join("config")
+                    .join("codex")
+                    .join("profiles")
+                    .join(sanitize_manifest_name(profile));
+                (d.clone(), Some(d))
+            } else {
+                (env_root.join("config").join("codex"), None)
+            };
+            reject_symlink_path(&cfg_dir)?;
+            let cfg_path = cfg_dir.join("config.toml");
+            reject_symlink_path(&cfg_path)?;
             let final_toml = if cfg_path.exists() {
                 let existing_raw = std::fs::read_to_string(&cfg_path)?;
                 let mut existing_doc = existing_raw.parse::<toml_edit::DocumentMut>()?;
@@ -1260,7 +1282,7 @@ fn write_scoped_runtime_config(
                 rendered
             };
             write_file_atomic(&cfg_path, final_toml)?;
-            Ok(Some(cfg_path))
+            Ok(Some((cfg_path, profile_home)))
         }
         "agy" => {
             let Some((_rel, rendered)) =
@@ -1268,9 +1290,21 @@ fn write_scoped_runtime_config(
             else {
                 return Ok(None);
             };
-            let cfg_path = env_root.join("config").join("agy").join("mcp_config.json");
+            let (cfg_dir, profile_home) = if let Some(profile) = profile_name {
+                let d = env_root
+                    .join("config")
+                    .join("agy")
+                    .join("profiles")
+                    .join(sanitize_manifest_name(profile));
+                (d.clone(), Some(d))
+            } else {
+                (env_root.join("config").join("agy"), None)
+            };
+            reject_symlink_path(&cfg_dir)?;
+            let cfg_path = cfg_dir.join("mcp_config.json");
+            reject_symlink_path(&cfg_path)?;
             write_file_atomic(&cfg_path, rendered)?;
-            Ok(Some(cfg_path))
+            Ok(Some((cfg_path, profile_home)))
         }
         _ => Ok(None),
     }
@@ -1381,13 +1415,26 @@ async fn cmd_run(
     if let Some(m) = &manifest {
         let use_trampoline =
             m.targets.secret_delivery.as_deref().unwrap_or("trampoline") == "trampoline";
-        if let Some(scoped_cfg_path) = write_scoped_runtime_config(
+        if let Some((scoped_cfg_path, profile_home)) = write_scoped_runtime_config(
             &env_root,
             runtime_id,
             profile,
             &scoped_mcp,
             use_trampoline,
         )? {
+            if let Some(home) = profile_home {
+                let home_str = home.to_string_lossy().into_owned();
+                match runtime_id {
+                    "codex" => {
+                        env.insert("CODEX_HOME".to_string(), home_str);
+                    }
+                    "agy" => {
+                        env.insert("AGY_CONFIG_DIR".to_string(), home_str.clone());
+                        env.insert("AGY_HOME".to_string(), home_str);
+                    }
+                    _ => {}
+                }
+            }
             env.insert(
                 "IR_MCP_CONFIG".to_string(),
                 scoped_cfg_path.to_string_lossy().into_owned(),
@@ -1396,11 +1443,14 @@ async fn cmd_run(
                 let has_mcp_flag = args
                     .iter()
                     .any(|a| a == "--mcp-config" || a.starts_with("--mcp-config="));
-                let has_strict_flag = args.iter().any(|a| a == "--strict-mcp-config");
-                if !has_mcp_flag {
-                    effective_args.push("--mcp-config".to_string());
-                    effective_args.push(scoped_cfg_path.to_string_lossy().into_owned());
+                if has_mcp_flag {
+                    anyhow::bail!(
+                        "cannot pass `--mcp-config` when `--profile` is set; profile scoping controls MCP configuration"
+                    );
                 }
+                let has_strict_flag = args.iter().any(|a| a == "--strict-mcp-config");
+                effective_args.push("--mcp-config".to_string());
+                effective_args.push(scoped_cfg_path.to_string_lossy().into_owned());
                 if !has_strict_flag {
                     effective_args.push("--strict-mcp-config".to_string());
                 }
@@ -1446,7 +1496,18 @@ async fn cmd_run(
         .await
         .with_context(|| format!("failed waiting on `{runtime_id}`"))?;
     if !status.success() {
-        return Err(ProcessExitError(status.code().unwrap_or(1)).into());
+        let code = status.code().unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status.signal().map_or(1, |sig| 128 + sig)
+            }
+            #[cfg(not(unix))]
+            {
+                1
+            }
+        });
+        return Err(ProcessExitError(code).into());
     }
 
     Ok(())

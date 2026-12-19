@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 /// Runtime binary resolution strategy configured in `[runtimes.<name>].mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RuntimeMode {
-    /// Prefer `.infrared/bin/<binary>`, falling back to `PATH`.
+    /// Resolve the binary from `PATH` only (never execute repo-local `.infrared/bin/*`).
     #[default]
     Global,
-    /// Require the binary inside `.infrared/bin/<binary>` (never fall back to `PATH`).
+    /// Require a non-symlink binary inside `.infrared/bin/<binary>` (never fall back to `PATH`).
     Venv,
 }
 
@@ -69,26 +69,26 @@ pub(crate) fn discover_runtime_binary_with_path(
     let bin_name = runtime_binary_name(runtime_id)?;
     let venv_bin_dir = env_root.join("bin");
 
-    if let Some(found) = find_executable_in_dir(&venv_bin_dir, bin_name) {
-        return Ok(found);
-    }
-
     match mode {
-        RuntimeMode::Venv => Err(IrError::Other(anyhow::anyhow!(
-            "runtime `{runtime_id}` is configured in `venv` mode, but `{bin_name}` was not found in {}",
-            venv_bin_dir.display()
-        ))),
+        RuntimeMode::Venv => {
+            if let Some(found) = find_executable_in_dir(&venv_bin_dir, bin_name, true)? {
+                return Ok(found);
+            }
+            Err(IrError::Other(anyhow::anyhow!(
+                "runtime `{runtime_id}` is configured in `venv` mode, but `{bin_name}` was not found in {}",
+                venv_bin_dir.display()
+            )))
+        }
         RuntimeMode::Global => {
             if let Some(path_var) = path_var {
                 for dir in std::env::split_paths(path_var).filter(|d| !d.as_os_str().is_empty()) {
-                    if let Some(found) = find_executable_in_dir(&dir, bin_name) {
+                    if let Some(found) = find_executable_in_dir(&dir, bin_name, false)? {
                         return Ok(found);
                     }
                 }
             }
             Err(IrError::Other(anyhow::anyhow!(
-                "runtime binary `{bin_name}` not found in {} or on PATH",
-                venv_bin_dir.display()
+                "runtime binary `{bin_name}` not found on PATH"
             )))
         }
     }
@@ -122,7 +122,11 @@ pub(crate) fn windows_executable_candidates(bin_name: &str, pathext: Option<&str
     list
 }
 
-fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
+fn find_executable_in_dir(
+    dir: &Path,
+    bin_name: &str,
+    reject_symlinks: bool,
+) -> IrResult<Option<PathBuf>> {
     #[cfg(windows)]
     let candidates: Vec<PathBuf> = {
         let pathext = std::env::var("PATHEXT").ok();
@@ -134,7 +138,21 @@ fn find_executable_in_dir(dir: &Path, bin_name: &str) -> Option<PathBuf> {
     #[cfg(not(windows))]
     let candidates: Vec<PathBuf> = vec![dir.join(bin_name)];
 
-    candidates.into_iter().find(|p| is_executable_file(p))
+    for candidate in candidates {
+        if reject_symlinks
+            && let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.file_type().is_symlink()
+        {
+            return Err(IrError::Other(anyhow::anyhow!(
+                "refusing to execute symlinked venv runtime binary `{}`",
+                candidate.display()
+            )));
+        }
+        if is_executable_file(&candidate) {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 fn is_executable_file(path: &Path) -> bool {

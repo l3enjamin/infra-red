@@ -104,6 +104,40 @@ mod tests {
 
         let found = discover_runtime_binary("claude", RuntimeMode::Venv, &env_root).unwrap();
         assert_eq!(found, bin_path);
+
+        // Global mode must ignore repo-local .infrared/bin and search PATH only.
+        assert!(
+            runtime::discover_runtime_binary_with_path(
+                "claude",
+                RuntimeMode::Global,
+                &env_root,
+                Some(std::ffi::OsStr::new("")),
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_project_venv_and_venv_discovery_reject_symlinks() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join(".infrared")).unwrap();
+        let err = ensure_project_venv(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        let clean = tempdir().unwrap();
+        let env_root = ensure_project_venv(clean.path()).unwrap();
+        let target_bin = outside.path().join("fake-claude");
+        std::fs::write(&target_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&target_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&target_bin, perms).unwrap();
+        std::os::unix::fs::symlink(&target_bin, env_root.join("bin/claude")).unwrap();
+
+        let err = discover_runtime_binary("claude", RuntimeMode::Venv, &env_root).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
     }
 
     #[test]
