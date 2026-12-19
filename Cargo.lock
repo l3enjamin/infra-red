@@ -2781,6 +2781,7 @@ dependencies = [
  "ir-store",
  "ir-targets",
  "keyring-core",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
@@ -2828,7 +2829,11 @@ dependencies = [
  "ir-core",
  "ir-manifest",
  "ir-runtime",
+ "ir-store",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2873,14 +2878,18 @@ dependencies = [
  "async-trait",
  "axum",
  "ir-core",
+ "ir-manifest",
  "ir-runtime",
  "ir-sandbox",
  "ir-store",
+ "reqwest",
  "rmcp",
  "schemars 1.2.3",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2904,7 +2913,9 @@ dependencies = [
  "ir-secrets",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -2914,9 +2925,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "ir-core",
+ "libc",
  "process-wrap",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2934,6 +2947,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tracing",
+ "url",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
  "zeroize",
@@ -2991,6 +3006,8 @@ dependencies = [
  "ir-sandbox",
  "ir-secrets",
  "ir-store",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

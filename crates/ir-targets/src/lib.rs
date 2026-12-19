@@ -16,7 +16,10 @@ pub mod trust;
 pub use doctor::{DoctorReport, audit_repository};
 pub use migrate::{MigrateReport, migrate_repository};
 pub use projectors::{
-    AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, ReconcileOptions,
-    VsCodeAdapter, project_manifest_to_targets, resolve_adapters,
+    AntigravityAdapter, ClaudeCodeAdapter, CodexAdapter, CursorAdapter, JetBrainsAdapter,
+    ReconcileOptions, VsCodeAdapter, ZedAdapter, jetbrains_user_acp_path,
+    project_manifest_to_targets, project_manifest_to_targets_with_ir_binary, render_target_config,
+    render_target_config_for_project, resolve_adapters, resolve_ir_binary_path,
+    target_config_rel_path,
 };
 pub use trust::{TrustedMcpEntry, TrustedMcpState, TrustedPluginEntry};

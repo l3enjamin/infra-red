@@ -15,6 +15,9 @@ keyring-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -31,7 +34,6 @@ linux-keyutils-keyring-store = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true
