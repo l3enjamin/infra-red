@@ -14,6 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
+pub mod proxy;
+
+pub use proxy::{
+    EgressProxyConfig, EgressProxyHandle, EgressProxyServer, PlaceholderStreamFilter,
+    ProxySecretBinding, SecretLeakBlocked, domain_matches_pattern, is_forbidden_upstream_ip,
+};
+
 /// Computes a deterministic, project-scoped identifier (`32` lowercase hex chars) from the
 /// canonical project root path so secrets stored in the OS vault are isolated per repository.
 pub fn project_scope_id(project_root: &Path) -> IrResult<String> {
