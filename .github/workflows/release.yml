@@ -13,8 +13,62 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify-release:
+    name: Verify Tag, Version & Changelog
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate version metadata
+        id: meta
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+          from pathlib import Path
+
+          cargo_text = Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE | re.DOTALL)
+          if not m:
+              sys.exit("error: could not parse [workspace.package].version from Cargo.toml")
+          cargo_version = m.group(1)
+
+          dep_versions = re.findall(
+              r'^ir-[a-z0-9-]+\s*=\s*\{\s*path\s*=\s*"crates/[^"]+"\s*,\s*version\s*=\s*"([^"]+)"',
+              cargo_text,
+              re.MULTILINE,
+          )
+          mismatched = [v for v in dep_versions if v != cargo_version]
+          if mismatched:
+              sys.exit(f"error: internal crate dependency versions {mismatched} do not match workspace version {cargo_version}")
+
+          ref = os.environ.get("GITHUB_REF", "")
+          if ref.startswith("refs/tags/v"):
+              tag = ref.removeprefix("refs/tags/")
+              tag_version = tag.removeprefix("v")
+              if tag_version != cargo_version:
+                  sys.exit(f"error: git tag '{tag}' does not match Cargo.toml version '{cargo_version}'")
+              changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
+              if not re.search(rf'^##\s+\[{re.escape(tag)}\]', changelog, re.MULTILINE):
+                  sys.exit(f"error: CHANGELOG.md is missing a '## [{tag}]' section")
+          else:
+              tag = f"v{cargo_version}"
+
+          is_prerelease = "true" if "-" in cargo_version else "false"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={cargo_version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+          print(f"Verified version={cargo_version}, tag={tag}, is_prerelease={is_prerelease}")
+          PY
+
   build-release:
     name: Build (${{ matrix.target }})
+    needs: verify-release
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -24,22 +78,27 @@ jobs:
             os: ubuntu-latest
             archive: tar.gz
             use_zigbuild: true
+            smoke_test: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-latest
             archive: tar.gz
             use_zigbuild: true
+            smoke_test: false
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             use_zigbuild: false
+            smoke_test: false
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
             use_zigbuild: false
+            smoke_test: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
             use_zigbuild: false
+            smoke_test: true
 
     steps:
       - name: Checkout repository
@@ -68,6 +127,30 @@ jobs:
       - name: Build release binaries (native)
         if: ${{ !matrix.use_zigbuild }}
         run: cargo build --release --locked --target ${{ matrix.target }} --bin ir --bin irx
+
+      - name: Smoke-test native release binaries (Unix)
+        if: matrix.smoke_test && matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          EXPECTED="${{ needs.verify-release.outputs.version }}"
+          IR_VER="$("target/${{ matrix.target }}/release/ir" --version)"
+          IRX_VER="$("target/${{ matrix.target }}/release/irx" --version)"
+          echo "ir: $IR_VER"
+          echo "irx: $IRX_VER"
+          echo "$IR_VER" | grep -Fq "$EXPECTED"
+          echo "$IRX_VER" | grep -Fq "$EXPECTED"
+
+      - name: Smoke-test native release binaries (Windows)
+        if: matrix.smoke_test && matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $expected = "${{ needs.verify-release.outputs.version }}"
+          $irVer = & "target\${{ matrix.target }}\release\ir.exe" --version
+          $irxVer = & "target\${{ matrix.target }}\release\irx.exe" --version
+          Write-Host "ir: $irVer"
+          Write-Host "irx: $irxVer"
+          if ($irVer -notmatch [regex]::Escape($expected)) { throw "Unexpected ir version: $irVer" }
+          if ($irxVer -notmatch [regex]::Escape($expected)) { throw "Unexpected irx version: $irxVer" }
 
       - name: Package archive & SHA-256 (Unix)
         if: matrix.archive == 'tar.gz'
@@ -104,20 +187,62 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-release
+    needs: [verify-release, build-release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
+      - name: Bundle installers and consolidated SHA256SUMS.txt
+        run: |
+          cp scripts/install.sh dist/install.sh
+          cp scripts/install.ps1 dist/install.ps1
+          cat dist/*.sha256 | sort -k2 > dist/SHA256SUMS.txt
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        run: |
+          python3 - "${{ needs.verify-release.outputs.tag }}" <<'PY'
+          import re, sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8") if Path("CHANGELOG.md").exists() else ""
+          pattern = re.compile(
+              rf'^##\s+\[{re.escape(tag)}\][^\n]*\n(.*?)(?=^##\s+\[|\Z)',
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match and match.group(1).strip():
+              Path("release-notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
+              print(f"Extracted release notes for {tag}.")
+          else:
+              Path("release-notes.md").write_text("", encoding="utf-8")
+              print(f"No changelog body found for {tag}; GitHub auto-generated notes will be used.")
+          PY
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body_path: release-notes.md
           generate_release_notes: true
+          prerelease: ${{ needs.verify-release.outputs.is_prerelease == 'true' }}

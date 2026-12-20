@@ -43,9 +43,21 @@ From a single declarative manifest (`infra-red.toml`) and deterministic lockfile
 - `irx --agent <id> [--with <mcp:name|skill:name>] [--sandbox <backend>] [--ro|--rw] [--timeout <secs>] -- <prompt>`: Run ephemeral one-shot sandboxed agent tasks cleanly.
 - `irx serve-mcp [--transport <stdio|streamable-http>] [--bind <addr>]`: Expose `irx_list_catalog` and `irx_run_isolated` as a stateless MCP `2026-07-28` server with SEP-2663 MCP Tasks support.
 
+## Quick Install
+
+```bash
+# macOS and Linux
+curl -LsSf https://l3enjamin.github.io/infra-red/install.sh | sh
+
+# Windows (PowerShell)
+irm https://l3enjamin.github.io/infra-red/install.ps1 | iex
+```
+
 ## Developer Onboarding & Documentation
 
+- **[Documentation Site](https://l3enjamin.github.io/infra-red/)**: Guides, CLI reference, manifest schema, and installation instructions.
 - **[Architecture & Dependency Rules](docs/ARCHITECTURE.md)**: Layering invariants, trait contracts, target projection matrix, and security boundaries.
+- **[Releasing (`scripts/release.sh`)](docs/development/releasing.md)**: Repeatable GitHub Release procedure, CI/CD gates, and rollback runbook.
 - **[Project Roadmap & Quick-Win Milestones](docs/ROADMAP.md)**: Phased delivery plan (`Phase 1A Quick-Win MVP` -> `Phase 4`) and exit verification gates.
 - **[Junior Developer Task Board](docs/JUNIOR_DEV_TASKS.md)**: Self-contained tickets (`IR-101`–`IR-403`) with exact file paths, Rust signatures, edge-case checklists, and test commands.
 
