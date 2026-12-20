@@ -1,0 +1,66 @@
+:root {
+  --ir-crimson: #c62828;
+  --ir-ember: #ff5722;
+}
+
+[data-md-color-scheme="default"] {
+  --md-primary-fg-color: #b71c1c;
+  --md-primary-fg-color--light: #e53935;
+  --md-primary-fg-color--dark: #7f0000;
+  --md-accent-fg-color: #e64a19;
+}
+
+[data-md-color-scheme="slate"] {
+  --md-primary-fg-color: #d32f2f;
+  --md-primary-fg-color--light: #ef5350;
+  --md-primary-fg-color--dark: #9a0007;
+  --md-accent-fg-color: #ff7043;
+}
+
+.ir-hero {
+  margin-bottom: 1.75rem;
+}
+
+.ir-hero-tagline {
+  font-size: 1.15rem;
+  color: var(--md-default-fg-color--light);
+  max-width: 46rem;
+  margin-bottom: 1.25rem;
+}
+
+.ir-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  margin-bottom: 1.5rem;
+}
+
+.ir-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 1rem;
+  margin: 1.5rem 0;
+}
+
+.ir-card {
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.5rem;
+  padding: 1rem 1.15rem;
+  background: var(--md-code-bg-color);
+}
+
+.ir-card h3 {
+  margin-top: 0;
+  margin-bottom: 0.4rem;
+  font-size: 1rem;
+}
+
+.ir-card p {
+  margin-bottom: 0;
+  font-size: 0.85rem;
+  color: var(--md-default-fg-color--light);
+}
+
+.md-typeset .tabbed-set {
+  border-radius: 0.4rem;
+}

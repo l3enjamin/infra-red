@@ -26,3 +26,7 @@ rustc-ice-*.txt
 # Infra-Red project-scoped isolated environments and local overrides
 .infrared/
 infra-red.local.toml
+
+# Local documentation builds
+site/
+.venv-docs/
