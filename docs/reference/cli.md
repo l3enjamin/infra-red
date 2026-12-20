@@ -2,9 +2,11 @@
 
 ## `ir`
 
-Global option:
+Global options:
 
 - `--project-dir <PATH>`: Override the project directory (defaults to current working directory).
+- `-h`, `--help` (or `ir help [SUBCOMMAND]`): Print concise or detailed help for `ir` or any subcommand.
+- `-V`, `--version`: Print the `ir` version.
 
 ### `ir init`
 
@@ -91,6 +93,11 @@ Start the ACP v1 Conductor proxy for Zed and JetBrains IDEs.
 ## `irx`
 
 Ephemeral, OS-sandboxed one-shot runner and stateless MCP `2026-07-28` server.
+
+Global options:
+
+- `-h`, `--help` (or `irx help [SUBCOMMAND]`): Print concise or detailed help for `irx` or any subcommand.
+- `-V`, `--version`: Print the `irx` version.
 
 ### One-Shot Execution
 
