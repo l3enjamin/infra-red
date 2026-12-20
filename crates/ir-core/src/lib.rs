@@ -14,7 +14,11 @@ pub mod traits;
 pub mod types;
 
 pub use error::{IrError, IrResult};
-pub use fs::write_file_atomic;
+pub use fs::{
+    canonical_display_path, find_executable_in_dir, find_executable_on_path, is_executable_file,
+    resolve_ir_binary_path, resolve_ir_binary_path_with_inputs, write_file_atomic,
+};
+pub use semver;
 pub use traits::{
     AgentRuntime, ArtifactSource, ProtocolBridge, SandboxBackend, SecretProvider, TargetAdapter,
 };

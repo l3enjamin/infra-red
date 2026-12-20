@@ -12,14 +12,20 @@ anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 ir-core.workspace = true
+ir-manifest.workspace = true
 ir-runtime.workspace = true
 ir-sandbox.workspace = true
 ir-store.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
 
 [lints]
 workspace = true
